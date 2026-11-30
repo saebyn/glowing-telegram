@@ -134,7 +134,7 @@ jobs:
         uses: docker/setup-buildx-action@v4
       
       - name: Build and push Docker images (Batch 1)
-        uses: docker/bake-action@v5
+        uses: docker/bake-action@v7
         with:
           files: |
             ./docker-bake.hcl
@@ -149,7 +149,7 @@ jobs:
           IMAGE_TAG: ${{ steps.image_tag.outputs.tag }}
       
       - name: Build and push Docker images (Batch 2)
-        uses: docker/bake-action@v5
+        uses: docker/bake-action@v7
         with:
           files: |
             ./docker-bake.hcl
