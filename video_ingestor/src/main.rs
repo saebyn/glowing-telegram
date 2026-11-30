@@ -28,7 +28,7 @@ const STEP_VERSION_AUDIO_UPLOAD: &str = "v1.0.0";
 const STEP_VERSION_KEYFRAMES: &str = "v1.0.0";
 const STEP_VERSION_METADATA: &str = "v1.0.0";
 const STEP_VERSION_SILENCE: &str = "v1.0.0";
-const STEP_VERSION_TRANSCODE_HLS: &str = "v1.1.0";
+const STEP_VERSION_TRANSCODE_HLS: &str = "v1.2.0";
 const STEP_VERSION_PEAKS: &str = "v1.0.0";
 const LEGACY_GLOBAL_INGESTION_VERSION: &str = "v1.1.0";
 
@@ -86,7 +86,8 @@ async fn main() {
         &input_key,
     )
     .await;
-    let plan = build_ingestion_version_plan(&stored_versions, &current_versions);
+    let plan =
+        build_ingestion_version_plan(&stored_versions, &current_versions);
 
     tracing::info!(
         "Ingestion plan for {}: audio_upload={}, keyframes={}, metadata={}, silence={}, transcode_hls={}, peaks={}",
@@ -226,7 +227,9 @@ async fn main() {
         None => None,
     };
     let keyframes_result = match keyframes_handle {
-        Some(handle) => Some(handle.await.expect("failed to extract keyframes")),
+        Some(handle) => {
+            Some(handle.await.expect("failed to extract keyframes"))
+        }
         None => None,
     };
     let metadata_result = match metadata_handle {
@@ -242,7 +245,9 @@ async fn main() {
         None => None,
     };
     let peaks_result = match peaks_handle {
-        Some(handle) => Some(handle.await.expect("failed to compute audio peaks")),
+        Some(handle) => {
+            Some(handle.await.expect("failed to compute audio peaks"))
+        }
         None => None,
     };
 
@@ -278,10 +283,8 @@ async fn main() {
         );
     }
     if plan.should_run_peaks {
-        updated_versions.insert(
-            STEP_PEAKS.to_string(),
-            STEP_VERSION_PEAKS.to_string(),
-        );
+        updated_versions
+            .insert(STEP_PEAKS.to_string(), STEP_VERSION_PEAKS.to_string());
     }
 
     let results = IngestionResults {
@@ -419,7 +422,8 @@ async fn save_results_to_dynamodb(
     let dynamodb_client = aws_sdk_dynamodb::Client::new(aws_config);
 
     let mut update_expressions: Vec<String> = Vec::new();
-    let mut expression_attribute_values: Vec<(String, AttributeValue)> = Vec::new();
+    let mut expression_attribute_values: Vec<(String, AttributeValue)> =
+        Vec::new();
     let mut expression_attribute_names: Vec<(String, String)> = Vec::new();
 
     if let Some(metadata) = results.metadata {
@@ -436,10 +440,8 @@ async fn save_results_to_dynamodb(
 
     if let Some(keyframes) = results.keyframes {
         update_expressions.push("keyframes = :keyframes".to_string());
-        expression_attribute_values.push((
-            ":keyframes".to_string(),
-            AttributeValue::Ss(keyframes),
-        ));
+        expression_attribute_values
+            .push((":keyframes".to_string(), AttributeValue::Ss(keyframes)));
     }
 
     if let Some(silence) = results.silence {
@@ -454,11 +456,15 @@ async fn save_results_to_dynamodb(
                             vec![
                                 (
                                     "start".to_string(),
-                                    AttributeValue::N(segment.start.as_secs().to_string()),
+                                    AttributeValue::N(
+                                        segment.start.as_secs().to_string(),
+                                    ),
                                 ),
                                 (
                                     "end".to_string(),
-                                    AttributeValue::N(segment.end.as_secs().to_string()),
+                                    AttributeValue::N(
+                                        segment.end.as_secs().to_string(),
+                                    ),
                                 ),
                             ]
                             .into_iter()
@@ -471,28 +477,10 @@ async fn save_results_to_dynamodb(
     }
 
     if let Some(transcode) = results.transcode {
-        update_expressions.push("transcode = :transcode".to_string());
-        expression_attribute_values.push((
-            ":transcode".to_string(),
-            AttributeValue::L(
-                transcode
-                    .into_iter()
-                    .map(|entry| {
-                        AttributeValue::M(
-                            vec![
-                                ("path".to_string(), AttributeValue::S(entry.path)),
-                                (
-                                    "duration".to_string(),
-                                    AttributeValue::N(entry.duration.to_string()),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        ));
+        for (name, value) in transcode_metadata(transcode) {
+            update_expressions.push(format!("{name} = :{name}"));
+            expression_attribute_values.push((format!(":{name}"), value));
+        }
     }
 
     if let Some(peaks) = results.peaks {
@@ -520,7 +508,8 @@ async fn save_results_to_dynamodb(
     for (step, version) in results.updated_versions {
         let name_key = format!("#step_{}", step);
         let value_key = format!(":version_{}", step);
-        update_expressions.push(format!("ingestion_versions.{} = {}", name_key, value_key));
+        update_expressions
+            .push(format!("ingestion_versions.{} = {}", name_key, value_key));
         expression_attribute_names.push((name_key, step));
         expression_attribute_values
             .push((value_key, AttributeValue::S(version)));
@@ -556,9 +545,52 @@ struct IngestionResults {
     audio: Option<String>,
     keyframes: Option<Vec<String>>,
     silence: Option<Vec<Segment>>,
-    transcode: Option<Vec<HLSEntry>>,
+    transcode: Option<HlsUpload>,
     peaks: Option<String>,
     updated_versions: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct HlsUpload {
+    playlist_key: String,
+    segments: Vec<HLSEntry>,
+}
+
+/// Publish both views of a completed transcode in the same metadata update.
+/// Existing stream/project playlists still consume the segment array.
+fn transcode_metadata(
+    transcode: HlsUpload,
+) -> [(&'static str, AttributeValue); 2] {
+    [
+        ("hls_playlist", AttributeValue::S(transcode.playlist_key)),
+        (
+            "transcode",
+            AttributeValue::L(
+                transcode
+                    .segments
+                    .into_iter()
+                    .map(|entry| {
+                        AttributeValue::M(
+                            [
+                                (
+                                    "path".to_string(),
+                                    AttributeValue::S(entry.path),
+                                ),
+                                (
+                                    "duration".to_string(),
+                                    AttributeValue::N(
+                                        entry.duration.to_string(),
+                                    ),
+                                ),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -573,11 +605,20 @@ struct IngestionVersionPlan {
 
 fn current_step_versions() -> HashMap<String, String> {
     vec![
-        (STEP_AUDIO_UPLOAD.to_string(), STEP_VERSION_AUDIO_UPLOAD.to_string()),
-        (STEP_KEYFRAMES.to_string(), STEP_VERSION_KEYFRAMES.to_string()),
+        (
+            STEP_AUDIO_UPLOAD.to_string(),
+            STEP_VERSION_AUDIO_UPLOAD.to_string(),
+        ),
+        (
+            STEP_KEYFRAMES.to_string(),
+            STEP_VERSION_KEYFRAMES.to_string(),
+        ),
         (STEP_METADATA.to_string(), STEP_VERSION_METADATA.to_string()),
         (STEP_SILENCE.to_string(), STEP_VERSION_SILENCE.to_string()),
-        (STEP_TRANSCODE_HLS.to_string(), STEP_VERSION_TRANSCODE_HLS.to_string()),
+        (
+            STEP_TRANSCODE_HLS.to_string(),
+            STEP_VERSION_TRANSCODE_HLS.to_string(),
+        ),
         (STEP_PEAKS.to_string(), STEP_VERSION_PEAKS.to_string()),
     ]
     .into_iter()
@@ -601,7 +642,9 @@ async fn get_stored_ingestion_versions(
 
     let mut versions = HashMap::new();
     if let Some(item_map) = item.item {
-        if let Some(AttributeValue::M(map)) = item_map.get("ingestion_versions") {
+        if let Some(AttributeValue::M(map)) =
+            item_map.get("ingestion_versions")
+        {
             for (step, value) in map {
                 if let AttributeValue::S(v) = value {
                     versions.insert(step.clone(), v.clone());
@@ -621,26 +664,17 @@ async fn get_stored_ingestion_versions(
                     STEP_AUDIO_UPLOAD.to_string(),
                     "v1.0.0".to_string(),
                 );
-                versions.insert(
-                    STEP_KEYFRAMES.to_string(),
-                    "v1.0.0".to_string(),
-                );
-                versions.insert(
-                    STEP_METADATA.to_string(),
-                    "v1.0.0".to_string(),
-                );
-                versions.insert(
-                    STEP_SILENCE.to_string(),
-                    "v1.0.0".to_string(),
-                );
+                versions
+                    .insert(STEP_KEYFRAMES.to_string(), "v1.0.0".to_string());
+                versions
+                    .insert(STEP_METADATA.to_string(), "v1.0.0".to_string());
+                versions
+                    .insert(STEP_SILENCE.to_string(), "v1.0.0".to_string());
                 versions.insert(
                     STEP_TRANSCODE_HLS.to_string(),
                     "v1.0.0".to_string(),
                 );
-                versions.insert(
-                    STEP_PEAKS.to_string(),
-                    "v1.0.0".to_string(),
-                );
+                versions.insert(STEP_PEAKS.to_string(), "v1.0.0".to_string());
             }
         }
     }
@@ -686,11 +720,7 @@ fn upload_audio_to_s3(
             .put_object()
             .bucket(output_bucket)
             .key(output_key.as_str())
-            .body(
-                ByteStream::from_path(audio_temp_file_path)
-                    .await
-                    .unwrap(),
-            )
+            .body(ByteStream::from_path(audio_temp_file_path).await.unwrap())
             .send()
             .await
             .expect("failed to upload audio");
@@ -800,7 +830,7 @@ fn do_transcode_task(
     input_video_file_path: String,
     output_bucket: String,
     input_key: String,
-) -> tokio::task::JoinHandle<Vec<gt_ffmpeg::transcode::HLSEntry>> {
+) -> tokio::task::JoinHandle<HlsUpload> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
     tokio::spawn(async move {
@@ -808,8 +838,8 @@ fn do_transcode_task(
         let transcode_temp_dir =
             tempfile::tempdir().expect("failed to create temp dir");
 
-        // Transcode the video file into HLS .ts segments
-        let transcode_files = gt_ffmpeg::transcode::hls(
+        // No stream offset: this playlist's timeline belongs to the recording.
+        let transcode = gt_ffmpeg::transcode::hls(
             transcode_temp_dir.path().to_str().unwrap(),
             &input_video_file_path,
             None,
@@ -817,10 +847,15 @@ fn do_transcode_task(
         .await
         .expect("failed to transcode");
 
+        // A new step version publishes at new URLs so cached segments cannot
+        // be mixed with the output of an earlier transcode version.
+        let output_prefix = format!(
+            "{transcode_prefix}/{input_key}/{STEP_VERSION_TRANSCODE_HLS}"
+        );
         let mut transcode_keys = Vec::new();
 
-        // Upload the transcoded files to an S3 bucket
-        for transcode_file in transcode_files {
+        // Upload every segment before publishing a playlist that references it.
+        for transcode_file in transcode.segments {
             let transcode_path = std::path::Path::new(&transcode_file.path);
             let transcode_basename = transcode_path
                 .file_name()
@@ -830,7 +865,7 @@ fn do_transcode_task(
                 .to_string();
 
             let transcode_key =
-                format!("{transcode_prefix}/{input_key}/{transcode_basename}");
+                format!("{output_prefix}/{transcode_basename}");
 
             tracing::info!(
                 "Uploading transcode: {} to {}",
@@ -846,19 +881,38 @@ fn do_transcode_task(
                     ByteStream::from_path(transcode_file.path).await.unwrap(),
                 )
                 .metadata("duration", transcode_file.duration.to_string())
-                .metadata("Content-Type", "video/MP2T")
+                .content_type("video/MP2T")
                 .send()
                 .await
                 .expect("failed to upload transcode");
 
             transcode_keys.push(HLSEntry {
-                path: transcode_key.clone(),
+                path: transcode_key,
                 duration: transcode_file.duration,
             });
         }
 
-        // Return the S3 keys of the transcoded files
-        transcode_keys
+        let playlist_key = format!("{output_prefix}/index.m3u8");
+        s3_client
+            .put_object()
+            .bucket(&output_bucket)
+            .key(&playlist_key)
+            .body(
+                ByteStream::from_path(transcode.playlist_path)
+                    .await
+                    .expect("failed to read HLS playlist"),
+            )
+            .content_type("application/vnd.apple.mpegurl")
+            .send()
+            .await
+            .expect("failed to upload HLS playlist");
+
+        // The caller only records the playlist, segment keys, and completed
+        // step version after all uploads have succeeded.
+        HlsUpload {
+            playlist_key,
+            segments: transcode_keys,
+        }
     })
 }
 
@@ -874,16 +928,18 @@ fn do_audio_peaks_task(
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
     tokio::spawn(async move {
-        let audio_peaks = gt_ffmpeg::audio_peaks::extract(&audio_temp_file_path)
-            .await
-            .expect("failed to compute audio peaks");
+        let audio_peaks =
+            gt_ffmpeg::audio_peaks::extract(&audio_temp_file_path)
+                .await
+                .expect("failed to compute audio peaks");
 
         let json = serde_json::json!({
             "peaks": audio_peaks.peaks,
             "duration": audio_peaks.duration,
         });
 
-        let json_bytes = serde_json::to_vec(&json).expect("failed to serialize peaks");
+        let json_bytes =
+            serde_json::to_vec(&json).expect("failed to serialize peaks");
 
         let output_key = format!("{peaks_prefix}/{input_key}.json");
 
@@ -901,4 +957,77 @@ fn do_audio_peaks_task(
 
         output_key
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HLSEntry, HashMap, HlsUpload, STEP_TRANSCODE_HLS,
+        build_ingestion_version_plan, current_step_versions,
+        transcode_metadata,
+    };
+
+    #[test]
+    fn recording_playlist_and_legacy_segments_share_a_metadata_update() {
+        let prefix = "transcode/streams/session/recording.mkv/v1.2.0";
+        let fields: HashMap<_, _> = transcode_metadata(HlsUpload {
+            playlist_key: format!("{prefix}/index.m3u8"),
+            segments: vec![
+                HLSEntry {
+                    path: format!("{prefix}/000.ts"),
+                    duration: 4.0,
+                },
+                HLSEntry {
+                    path: format!("{prefix}/001.ts"),
+                    duration: 0.25,
+                },
+            ],
+        })
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            fields["hls_playlist"].as_s().unwrap(),
+            &format!("{prefix}/index.m3u8"),
+        );
+        let segments = fields["transcode"].as_l().unwrap();
+        assert_eq!(segments.len(), 2);
+        for (index, duration) in ["4", "0.25"].iter().enumerate() {
+            let entry = segments[index].as_m().unwrap();
+            assert_eq!(
+                entry["path"].as_s().unwrap(),
+                &format!("{prefix}/{index:03}.ts"),
+            );
+            assert_eq!(entry["duration"].as_n().unwrap().as_str(), *duration);
+        }
+    }
+
+    #[test]
+    fn previous_hls_version_only_reprocesses_the_transcode_step() {
+        let current = current_step_versions();
+        let mut stored = current.clone();
+        stored.insert(STEP_TRANSCODE_HLS.to_string(), "v1.1.0".to_string());
+
+        let plan = build_ingestion_version_plan(&stored, &current);
+
+        assert!(plan.should_run_transcode_hls);
+        assert!(!plan.should_run_audio_upload);
+        assert!(!plan.should_run_keyframes);
+        assert!(!plan.should_run_metadata);
+        assert!(!plan.should_run_silence);
+        assert!(!plan.should_run_peaks);
+    }
+
+    #[test]
+    fn completed_hls_version_does_not_reprocess_the_recording() {
+        let versions = current_step_versions();
+        let plan = build_ingestion_version_plan(&versions, &versions);
+
+        assert!(!plan.should_run_transcode_hls);
+        assert!(!plan.should_run_audio_upload);
+        assert!(!plan.should_run_keyframes);
+        assert!(!plan.should_run_metadata);
+        assert!(!plan.should_run_silence);
+        assert!(!plan.should_run_peaks);
+    }
 }

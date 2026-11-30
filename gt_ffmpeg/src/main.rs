@@ -24,14 +24,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tokio::fs::create_dir_all(&args.output).await?;
 
-    let entries = gt_ffmpeg::transcode::hls(
+    let output = gt_ffmpeg::transcode::hls(
         &args.output.to_string_lossy(),
         &args.input.to_string_lossy(),
         args.offset,
     )
     .await?;
 
-    for entry in entries {
+    for entry in output.segments {
         println!("{}\t{}", entry.duration, entry.path);
     }
 
