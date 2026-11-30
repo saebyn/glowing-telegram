@@ -34,7 +34,7 @@ jobs:
     
     steps:
       - name: Checkout specified branch
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.branch }}
       
@@ -95,7 +95,7 @@ jobs:
     
     steps:
       - name: Checkout specified branch
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.branch }}
       
@@ -179,7 +179,7 @@ jobs:
     
     steps:
       - name: Checkout specified branch
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.branch }}
       
