@@ -86,6 +86,10 @@ pub async fn hls(
         .arg("zerolatency") // reduces latency for streaming
         .arg("-crf") // sets constant rate factor for quality
         .arg("30") // 0-51, lower is better quality. 23 is default
+        // Preserve source frames when audio and video start at different
+        // timestamps; automatic synchronization can duplicate or drop frames.
+        .arg("-fps_mode:v")
+        .arg("passthrough")
         .arg("-vf") // sets video filter
         .arg("scale=-2:480") // scales to 480p while maintaining aspect ratio
         .arg("-c:a") // choose audio codec

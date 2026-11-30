@@ -42,6 +42,10 @@ HLS helper. A recording's `start_time` within its parent stream is organizationa
 metadata; consumers must not add it when seeking in this preview. Clip bounds
 for this source therefore use recording-local positions.
 
+Video timestamp passthrough preserves the recording's frames and cadence when
+audio and video start at different times. Raw MPEG-TS transport timestamps need
+not start at zero; compare elapsed content timing when validating alignment.
+
 The HLS ingestion step changes from `v1.1.0` to `v1.2.0`. On the next ingestion
 of an existing recording whose other steps are current, only HLS reruns; audio,
 keyframes, metadata, silence detection, and peaks retain their current results.
@@ -96,6 +100,16 @@ Confirm the playlist declares VOD, ends with `#EXT-X-ENDLIST`, references only
 relative segment filenames, and decodes through the recording's end. Check
 playback near the beginning and end against the original recording; no parent
 stream offset should appear.
+
+An opt-in regression test generates a short recording with different audio and
+video start times and checks that the preview preserves its video frames and
+elapsed timing:
+
+```sh
+cargo +stable test -p gt_ffmpeg --test recording_hls -- --ignored
+```
+
+The normal workspace test run skips this FFmpeg-dependent integration test.
 
 After an authorized rollout and successful ingestion:
 
