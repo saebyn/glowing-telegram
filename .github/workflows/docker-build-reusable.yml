@@ -118,7 +118,7 @@ jobs:
       # This still preserves cargo-chef dependency caching benefits.
       - name: Build and push Docker images (Batch 1)
         if: ${{ inputs.build_batch1 }}
-        uses: docker/bake-action@v5
+        uses: docker/bake-action@v7
         with:
           files: |
             ./docker-bake.hcl
@@ -135,7 +135,7 @@ jobs:
       # Using mode=min for cache export (see Batch 1 comment for details)
       - name: Build and push Docker images (Batch 2)
         if: ${{ inputs.build_batch2 }}
-        uses: docker/bake-action@v5
+        uses: docker/bake-action@v7
         with:
           files: |
             ./docker-bake.hcl
