@@ -39,7 +39,7 @@ jobs:
           ref: ${{ inputs.branch }}
       
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::159222827421:role/GlowingTelegram-DockerGithubActionRole
           aws-region: us-west-2
@@ -116,7 +116,7 @@ jobs:
           echo "Sanitized branch name: ${BRANCH_NAME}"
       
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::159222827421:role/GlowingTelegram-DockerGithubActionRole
           aws-region: us-west-2
@@ -195,7 +195,7 @@ jobs:
           fi
       
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::159222827421:role/GlowingTelegram-DockerGithubActionRole
           aws-region: us-west-2
