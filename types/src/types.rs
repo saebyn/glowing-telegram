@@ -119,7 +119,9 @@ pub enum Method {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CutList {
-    /// Audio channel mixing and volume control configuration
+    /// Audio channel routes applied to the assembled output timeline. Routes to the same output
+    /// channel are summed; output channels without routes are silent. An absent or empty array
+    /// preserves the original audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mixing: Option<Vec<AudioChannelMixing>>,
 
@@ -141,7 +143,9 @@ pub struct CutList {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioChannelMixing {
-    /// Volume keyframes for this channel throughout the timeline
+    /// Volume keyframes on the output timeline. Levels interpolate linearly between keyframes
+    /// and hold the nearest level outside them; absent or empty keyframes use volume 1.
+    /// Duplicate frames use the last value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyframes: Option<Vec<AudioChannelKeyframe>>,
 
@@ -351,7 +355,9 @@ pub struct Episode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CutListClass {
-    /// Audio channel mixing and volume control configuration
+    /// Audio channel routes applied to the assembled output timeline. Routes to the same output
+    /// channel are summed; output channels without routes are silent. An absent or empty array
+    /// preserves the original audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_mixing: Option<Vec<AudioChannelMixing>>,
 

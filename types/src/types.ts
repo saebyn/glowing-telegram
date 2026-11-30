@@ -109,7 +109,9 @@ export type Method = "webhook" | "websocket";
 
 export interface CutList {
     /**
-     * Audio channel mixing and volume control configuration
+     * Audio channel routes applied to the assembled output timeline. Routes to the same output
+     * channel are summed; output channels without routes are silent. An absent or empty array
+     * preserves the original audio.
      */
     audioMixing?: AudioChannelMixing[];
     /**
@@ -119,7 +121,7 @@ export interface CutList {
     /**
      * Ordered media sections to form the output timeline sequence
      */
-    outputTrack: OutputTrack[];
+    outputTrack: [OutputTrack, ...OutputTrack[]];
     /**
      * One or more overlay tracks
      */
@@ -135,7 +137,9 @@ export interface CutList {
  */
 export interface AudioChannelMixing {
     /**
-     * Volume keyframes for this channel throughout the timeline
+     * Volume keyframes on the output timeline. Levels interpolate linearly between keyframes
+     * and hold the nearest level outside them; absent or empty keyframes use volume 1.
+     * Duplicate frames use the last value.
      */
     keyframes?: AudioChannelKeyframe[];
     /**
@@ -303,7 +307,9 @@ export interface Episode {
 
 export interface CutListClass {
     /**
-     * Audio channel mixing and volume control configuration
+     * Audio channel routes applied to the assembled output timeline. Routes to the same output
+     * channel are summed; output channels without routes are silent. An absent or empty array
+     * preserves the original audio.
      */
     audioMixing?: AudioChannelMixing[];
     /**
@@ -313,7 +319,7 @@ export interface CutListClass {
     /**
      * Ordered media sections to form the output timeline sequence
      */
-    outputTrack: OutputTrack[];
+    outputTrack: [OutputTrack, ...OutputTrack[]];
     /**
      * One or more overlay tracks
      */
@@ -500,7 +506,7 @@ export interface StreamWidget {
     /**
      * Widget configuration settings
      */
-    config?: { [key: string]: any };
+    config?: { [key: string]: unknown };
     /**
      * ISO 8601 timestamp when the widget was created
      */
@@ -512,7 +518,7 @@ export interface StreamWidget {
     /**
      * Current widget state data
      */
-    state?: { [key: string]: any };
+    state?: { [key: string]: unknown };
     /**
      * Display title for the widget
      */
@@ -697,11 +703,11 @@ export interface WebSocketMessage {
     type:      WebSocketMessageType;
     widgetId?: string;
     action?:   string;
-    payload?:  { [key: string]: any };
-    config?:   { [key: string]: any };
-    state?:    { [key: string]: any };
+    payload?:  { [key: string]: unknown };
+    config?:   { [key: string]: unknown };
+    state?:    { [key: string]: unknown };
     error?:    string;
-    result?:   { [key: string]: any };
+    result?:   { [key: string]: unknown };
     success?:  boolean;
     task?:     Task;
     [property: string]: unknown;
