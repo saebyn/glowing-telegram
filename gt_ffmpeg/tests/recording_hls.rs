@@ -46,9 +46,6 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     let temp = tempfile::tempdir().expect("temporary media directory");
     let source_path = temp.path().join("recording.mkv");
     let hls_directory = temp.path().join("hls");
-    tokio::fs::create_dir(&hls_directory)
-        .await
-        .expect("HLS directory");
 
     // PCM avoids negative AAC priming timestamps in the source. The video
     // starts slightly after the audio; implicit CFR synchronization used to
@@ -98,10 +95,27 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     let source_frames = video_timestamps(&source_path).await;
     assert_eq!(source_frames.len(), 270);
     assert!(source_frames[0] > 0.02, "fixture must start after zero");
-    let source_metadata =
-        gt_ffmpeg::ffprobe::probe(source_path.to_str().unwrap())
-            .await
-            .expect("probe source recording");
+    let source_metadata = gt_ffmpeg::ffprobe::probe_with_frame_count(
+        source_path.to_str().unwrap(),
+    )
+    .await
+    .expect("probe source recording");
+    let source_count = source_metadata
+        .video_frame_count()
+        .expect("count source video frames before generating HLS");
+    assert_eq!(source_count, 270);
+    assert_eq!(
+        source_count,
+        u64::try_from(source_frames.len())
+            .expect("decoded source frame count"),
+    );
+    assert!(
+        source_metadata
+            .streams
+            .iter()
+            .any(|stream| stream.codec_type == "audio"),
+        "source counting must retain audio stream metadata",
+    );
     let container_duration = f64::from(
         source_metadata
             .format
@@ -114,6 +128,34 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
         "the audio tail must make container duration exceed the video span",
     );
 
+    // FFprobe can report a positive partial count and exit successfully for
+    // truncated MKV input; source analysis must still reject the recording.
+    let truncated_path = temp.path().join("truncated.mkv");
+    let source_bytes = tokio::fs::copy(&source_path, &truncated_path)
+        .await
+        .expect("copy recording for truncation check");
+    let truncated = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&truncated_path)
+        .await
+        .expect("open recording copy");
+    truncated
+        .set_len(source_bytes / 2)
+        .await
+        .expect("truncate recording copy");
+    drop(truncated);
+    assert!(
+        gt_ffmpeg::ffprobe::probe_with_frame_count(
+            truncated_path.to_str().unwrap()
+        )
+        .await
+        .is_err(),
+        "a truncated recording must not supply a partial source frame count",
+    );
+
+    tokio::fs::create_dir(&hls_directory)
+        .await
+        .expect("HLS directory");
     let hls = gt_ffmpeg::transcode::hls(
         hls_directory.to_str().unwrap(),
         source_path.to_str().unwrap(),
@@ -123,10 +165,15 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     .expect("transcode recording");
     let preview_frames = video_timestamps(Path::new(&hls.playlist_path)).await;
 
+    hls.validate_video_frame_count(source_count)
+        .expect("HLS must preserve the independently measured source count");
+    assert!(
+        hls.validate_video_frame_count(source_count + 1).is_err(),
+        "HLS validation must reject a different source frame count",
+    );
     assert_eq!(
-        hls.video_frame_count,
-        u64::try_from(source_frames.len()).expect("source frame count"),
-        "the reported count must match the recording's decoded video frames",
+        hls.video_frame_count, source_count,
+        "the output count must match the independently measured source count",
     );
     assert_eq!(
         hls.video_frame_count,
@@ -188,9 +235,6 @@ async fn recording_hls_counts_a_single_frame_at_a_rational_rate() {
     // Unlike one-frame MKV, MP4 supplies format.start_time for our probe model.
     let source_path = temp.path().join("single-frame.mp4");
     let hls_directory = temp.path().join("hls");
-    tokio::fs::create_dir(&hls_directory)
-        .await
-        .expect("HLS directory");
 
     // A single frame distinguishes a count from a zero-based frame index.
     // Use a rational rate and no audio so neither duration nor audio output
@@ -227,7 +271,24 @@ async fn recording_hls_counts_a_single_frame_at_a_rational_rate() {
 
     let source_frames = video_timestamps(&source_path).await;
     assert_eq!(source_frames.len(), 1);
+    let source_metadata = gt_ffmpeg::ffprobe::probe_with_frame_count(
+        source_path.to_str().unwrap(),
+    )
+    .await
+    .expect("probe single-frame source recording");
+    let source_count = source_metadata
+        .video_frame_count()
+        .expect("count source video frames before generating HLS");
+    assert_eq!(source_count, 1);
+    assert_eq!(
+        source_count,
+        u64::try_from(source_frames.len())
+            .expect("decoded source frame count"),
+    );
 
+    tokio::fs::create_dir(&hls_directory)
+        .await
+        .expect("HLS directory");
     let hls = gt_ffmpeg::transcode::hls(
         hls_directory.to_str().unwrap(),
         source_path.to_str().unwrap(),
@@ -237,11 +298,9 @@ async fn recording_hls_counts_a_single_frame_at_a_rational_rate() {
     .expect("transcode single-frame recording");
     let preview_frames = video_timestamps(Path::new(&hls.playlist_path)).await;
 
-    assert_eq!(hls.video_frame_count, 1);
-    assert_eq!(
-        hls.video_frame_count,
-        u64::try_from(source_frames.len()).expect("source frame count"),
-    );
+    hls.validate_video_frame_count(source_count)
+        .expect("HLS must preserve the single source frame");
+    assert_eq!(hls.video_frame_count, source_count);
     assert_eq!(
         hls.video_frame_count,
         u64::try_from(preview_frames.len()).expect("preview frame count"),

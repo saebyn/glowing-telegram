@@ -843,8 +843,8 @@ pub struct VideoClip {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcription: Option<Transcription>,
 
-    /// The exact video frame count from the completed frame-preserving HLS transcode of the
-    /// recording's first video stream.
+    /// The exact number of video frames in this recorded segment, counted directly from the
+    /// source recording.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_frame_count: Option<i64>,
 }

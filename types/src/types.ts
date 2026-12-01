@@ -620,8 +620,8 @@ export interface VideoClip {
     summary?:       Summary;
     transcription?: Transcription;
     /**
-     * The exact video frame count from the completed frame-preserving HLS transcode of the
-     * recording's first video stream.
+     * The exact number of video frames in this recorded segment, counted directly from the
+     * source recording.
      */
     video_frame_count?: number;
 }

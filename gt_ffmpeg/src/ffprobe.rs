@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use std::process::Stdio;
+use tokio::{io::AsyncReadExt, process::Command};
+
+type Result<T> =
+    std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// Recording metadata is consumed as a JavaScript number as well as a Rust
+// integer. Counts must remain exact in both representations.
+pub(crate) const MAX_VIDEO_FRAME_COUNT: u64 = 9_007_199_254_740_991;
 
 /*
 Sample ffprobe output
@@ -258,7 +266,9 @@ Sample ffprobe output
 }
 */
 
-fn str_to_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+fn str_to_u32<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -269,7 +279,9 @@ where
     }
 }
 
-fn str_to_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+fn str_to_u64<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -280,7 +292,9 @@ where
     }
 }
 
-fn str_to_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+fn str_to_f32<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<f32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -327,6 +341,11 @@ pub struct FFProbeStream {
     pub start_pts: Option<u32>,
     pub start_time: Option<String>,
     pub bits_per_raw_sample: Option<String>,
+
+    /// Frames actually decoded by `ffprobe -count_frames`, when requested.
+    #[serde(default, deserialize_with = "str_to_u64")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_read_frames: Option<u64>,
 
     #[serde(default)]
     #[serde(deserialize_with = "str_to_u32")]
@@ -395,6 +414,26 @@ pub struct FFProbeOutput {
     pub format: FFProbeFormat,
 }
 
+impl FFProbeOutput {
+    /// Exact source frame count for the same video track selected by `0:v:0`.
+    /// Requires a successful full probe with frame counting enabled.
+    ///
+    /// # Errors
+    /// Rejects a missing, zero, or unsafe decoded video frame count.
+    pub fn video_frame_count(&self) -> Result<u64> {
+        let count = self
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "video")
+            .and_then(|stream| stream.nb_read_frames)
+            .ok_or("missing decoded source video frame count")?;
+        if count == 0 || count > MAX_VIDEO_FRAME_COUNT {
+            return Err("source video frame count must be a positive safe JSON integer".into());
+        }
+        Ok(count)
+    }
+}
+
 /// Probe a media file using ffprobe
 ///
 /// # Arguments
@@ -405,32 +444,183 @@ pub struct FFProbeOutput {
 ///
 /// # Errors
 /// `Box<dyn std::error::Error + Send + Sync>` - If ffprobe fails to execute or the output is not parsable
-pub async fn probe(
-    path: &str,
-) -> Result<FFProbeOutput, Box<dyn std::error::Error + Send + Sync>> {
-    tracing::info!("Probing {}", path);
+pub async fn probe(path: &str) -> Result<FFProbeOutput> {
+    run_probe(path, false).await
+}
 
-    let Ok(output) = Command::new("ffprobe")
+/// Read source metadata and count decoded frames through the complete input.
+/// Retains every stream's metadata, including audio; the source recording's
+/// video count is available through `FFProbeOutput::video_frame_count`.
+///
+/// # Errors
+/// Rejects process or decoding errors and missing or invalid video counts.
+pub async fn probe_with_frame_count(path: &str) -> Result<FFProbeOutput> {
+    run_probe(path, true).await
+}
+
+async fn run_probe(path: &str, count_frames: bool) -> Result<FFProbeOutput> {
+    tracing::info!(path, count_frames, "Probing source recording");
+
+    let mut command = Command::new("ffprobe");
+    command
+        .arg("-hide_banner")
         .arg("-v")
-        .arg("quiet")
+        .arg("error")
         .arg("-print_format")
         .arg("json")
         .arg("-show_format")
-        .arg("-show_streams")
+        .arg("-show_streams");
+    if count_frames {
+        // Read the whole input, retaining all stream metadata. `nb_frames`
+        // may be absent or merely a container declaration; `nb_read_frames`
+        // counts the frames actually decoded from the recording.
+        command
+            .arg("-err_detect")
+            .arg("+explode")
+            .arg("-count_frames");
+    }
+    let mut child = command
         .arg(path)
-        .output()
-        .await
-    else {
-        return Err("Failed to execute ffprobe".into());
-    };
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("missing ffprobe output pipe")?;
+    let stderr = child.stderr.take().ok_or("missing ffprobe error pipe")?;
 
-    let output = String::from_utf8_lossy(&output.stdout);
+    // FFprobe can exit successfully after a read/decode error and report a
+    // partial count. Reject error-level stderr immediately, draining stdout
+    // concurrently so neither pipe blocks a long recording. The first error
+    // is bounded, and dropping the child stops the failed probe.
+    let (output, ()) = tokio::try_join!(
+        read_probe_output(stdout),
+        reject_probe_errors(stderr),
+    )?;
+    let status = child.wait().await?;
+    if !status.success() {
+        return Err(format!("Source probe failed with status {status}").into());
+    }
 
-    match serde_json::from_str(&output) {
-        Ok(output) => Ok(output),
-        Err(err) => {
-            tracing::error!("Failed to parse ffprobe output: {}", err);
-            Err("Failed to parse ffprobe output".into())
+    let metadata: FFProbeOutput = serde_json::from_slice(&output)?;
+    if count_frames {
+        metadata.video_frame_count()?;
+    }
+    Ok(metadata)
+}
+
+async fn read_probe_output(
+    mut stdout: tokio::process::ChildStdout,
+) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output).await?;
+    Ok(output)
+}
+
+async fn reject_probe_errors(
+    mut stderr: tokio::process::ChildStderr,
+) -> Result<()> {
+    let mut buffer = [0; 4096];
+    let length = stderr.read(&mut buffer).await?;
+    if length != 0 {
+        return Err(format!(
+            "Source probe reported an error: {}",
+            String::from_utf8_lossy(&buffer[..length]).trim(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FFProbeOutput, MAX_VIDEO_FRAME_COUNT};
+    use serde_json::{Value, json};
+
+    fn metadata_with_streams(streams: Value) -> FFProbeOutput {
+        serde_json::from_value(json!({
+            "streams": streams,
+            "format": {
+                "filename": "recording.mkv",
+                "nb_streams": 3,
+                "nb_programs": 0,
+                "format_name": "matroska,webm",
+                "format_long_name": "Matroska / WebM",
+                "start_time": "0.000000",
+                "duration": "100.000000",
+                "probe_score": 100,
+                "tags": {},
+            },
+        }))
+        .expect("parse source metadata")
+    }
+
+    #[test]
+    fn counts_first_video_track_and_preserves_other_stream_metadata() {
+        let metadata = metadata_with_streams(json!([
+            {"index": 0, "codec_type": "audio", "channels": 2, "nb_read_frames": "9999"},
+            {"index": 1, "codec_type": "video", "nb_frames": "6000", "nb_read_frames": "270"},
+            {"index": 2, "codec_type": "audio", "channels": 2, "nb_read_frames": "9999"},
+            {"index": 3, "codec_type": "video", "nb_read_frames": "300"},
+        ]));
+
+        assert_eq!(metadata.video_frame_count().unwrap(), 270);
+        assert_eq!(metadata.streams.len(), 4);
+        assert_eq!(metadata.streams[0].channels, Some(2));
+        assert_eq!(metadata.streams[2].channels, Some(2));
+        assert_eq!(metadata.format.duration, Some(100.0));
+        assert_eq!(
+            serde_json::to_value(metadata).unwrap()["streams"][1]["nb_read_frames"],
+            json!(270),
+        );
+    }
+
+    #[test]
+    fn accepts_one_frame_and_the_largest_exact_json_integer() {
+        for count in [1, MAX_VIDEO_FRAME_COUNT] {
+            let metadata = metadata_with_streams(json!([
+                {"index": 0, "codec_type": "video", "nb_read_frames": count.to_string()},
+            ]));
+            assert_eq!(metadata.video_frame_count().unwrap(), count);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_decoded_source_video_count() {
+        for streams in [
+            json!([]),
+            json!([{"index": 0, "codec_type": "audio", "nb_read_frames": "270"}]),
+            json!([{"index": 0, "codec_type": "video", "nb_frames": "270"}]),
+            json!([
+                {"index": 0, "codec_type": "video"},
+                {"index": 1, "codec_type": "video", "nb_read_frames": "270"},
+            ]),
+        ] {
+            assert!(
+                metadata_with_streams(streams).video_frame_count().is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsafe_decoded_source_counts() {
+        for count in [
+            "",
+            "N/A",
+            "0",
+            "-1",
+            "1.5",
+            "NaN",
+            "9007199254740992",
+            "18446744073709551616",
+        ] {
+            let metadata = metadata_with_streams(json!([
+                {"index": 0, "codec_type": "video", "nb_read_frames": count},
+            ]));
+            assert!(
+                metadata.video_frame_count().is_err(),
+                "accepted {count:?}"
+            );
         }
     }
 }

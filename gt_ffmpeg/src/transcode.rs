@@ -4,14 +4,10 @@ use tokio::{
     process::Command,
 };
 
-use crate::ffprobe;
+use crate::ffprobe::{self, MAX_VIDEO_FRAME_COUNT};
 
 type Result<T> =
     std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-// Metadata is also consumed as a JavaScript number. Never publish a count
-// that would lose integer precision when represented in JSON clients.
-const MAX_VIDEO_FRAME_COUNT: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug)]
 pub struct HLSEntry {
@@ -24,9 +20,29 @@ pub struct HLSOutput {
     /// Local path of the complete media playlist, with relative segment URIs.
     pub playlist_path: String,
     pub segments: Vec<HLSEntry>,
-    /// Exact frame count of the recording's first video stream, preserved
-    /// one-for-one in the successfully completed HLS encode.
+    /// Video frames emitted by the completed HLS encode. Compare this with
+    /// the independently measured source count before publishing the preview.
     pub video_frame_count: u64,
+}
+
+impl HLSOutput {
+    /// Require the preview to preserve the source recording's frame count.
+    ///
+    /// # Errors
+    /// Rejects an invalid source count or a preview with a different count.
+    pub fn validate_video_frame_count(&self, source_count: u64) -> Result<()> {
+        if source_count == 0 || source_count > MAX_VIDEO_FRAME_COUNT {
+            return Err("source video frame count must be a positive safe JSON integer".into());
+        }
+        if self.video_frame_count != source_count {
+            return Err(format!(
+                "HLS video frame count {} does not match source count {source_count}",
+                self.video_frame_count,
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// Transcode a video into HLS format.
@@ -145,9 +161,9 @@ pub async fn hls(
 
     // Drain progress continuously so long recordings do not accumulate logs
     // in memory or block the encoder on a full pipe. This pipeline maps exactly
-    // one video stream, scales without changing frames, and uses libx264 with
-    // timestamp passthrough. Its final output frame count is therefore also
-    // the source video frame count. Revalidate that contract if these change.
+    // one video stream and uses libx264, so the final counter measures encoded
+    // preview frames. The ingestor compares it with its source-probe count;
+    // it does not use this output counter as source metadata.
     let stdout = child.stdout.take().ok_or("missing FFmpeg progress pipe")?;
     let mut lines = BufReader::new(stdout).lines();
     let mut progress = HlsProgress::default();
@@ -370,9 +386,23 @@ fn build_joined_four_channel_output(
 #[cfg(test)]
 mod tests {
     use super::{
-        HlsProgress, MAX_VIDEO_FRAME_COUNT, Result,
+        HLSOutput, HlsProgress, MAX_VIDEO_FRAME_COUNT, Result,
         build_joined_four_channel_output, parse_hls_playlist,
     };
+
+    #[test]
+    fn validates_preview_count_against_independently_counted_source() {
+        let output = HLSOutput {
+            playlist_path: "recording/index.m3u8".to_string(),
+            segments: vec![],
+            video_frame_count: 270,
+        };
+
+        assert!(output.validate_video_frame_count(270).is_ok());
+        for source_count in [0, 269, 271, MAX_VIDEO_FRAME_COUNT + 1] {
+            assert!(output.validate_video_frame_count(source_count).is_err());
+        }
+    }
 
     fn read_progress(progress: &str) -> Result<u64> {
         let mut reader = HlsProgress::default();

@@ -26,7 +26,7 @@ const STEP_PEAKS: &str = "peaks";
 
 const STEP_VERSION_AUDIO_UPLOAD: &str = "v1.0.0";
 const STEP_VERSION_KEYFRAMES: &str = "v1.0.0";
-const STEP_VERSION_METADATA: &str = "v1.0.0";
+const STEP_VERSION_METADATA: &str = "v1.1.0";
 const STEP_VERSION_SILENCE: &str = "v1.0.0";
 const STEP_VERSION_TRANSCODE_HLS: &str = "v1.3.0";
 const STEP_VERSION_PEAKS: &str = "v1.0.0";
@@ -196,13 +196,25 @@ async fn main() {
         None
     };
 
+    // Establish source metadata independently before generating the preview.
+    // An HLS rerun always refreshes this probe, even when metadata is current.
+    let metadata_result = match metadata_handle {
+        Some(handle) => Some(handle.await.expect("failed to get metadata")),
+        None => None,
+    };
+
     let transcode_handle = if plan.should_run_transcode_hls {
+        let source_video_frame_count = metadata_result
+            .as_ref()
+            .expect("HLS requires counted source metadata")
+            .video_frame_count;
         Some(do_transcode_task(
             &aws_config,
             config.transcode_prefix.clone(),
             input_video_file_path.clone(),
             config.output_bucket.clone(),
             input_key.clone(),
+            source_video_frame_count,
         ))
     } else {
         None
@@ -230,10 +242,6 @@ async fn main() {
         Some(handle) => {
             Some(handle.await.expect("failed to extract keyframes"))
         }
-        None => None,
-    };
-    let metadata_result = match metadata_handle {
-        Some(handle) => Some(handle.await.expect("failed to get metadata")),
         None => None,
     };
     let silence_result = match silence_handle {
@@ -427,9 +435,10 @@ async fn save_results_to_dynamodb(
     let mut expression_attribute_names: Vec<(String, String)> = Vec::new();
 
     if let Some(metadata) = results.metadata {
-        update_expressions.push("metadata = :metadata".to_string());
-        expression_attribute_values
-            .push((":metadata".to_string(), format_metadata(&metadata)));
+        for (name, value) in source_metadata_fields(&metadata) {
+            update_expressions.push(format!("{name} = :{name}"));
+            expression_attribute_values.push((format!(":{name}"), value));
+        }
     }
 
     if let Some(audio) = results.audio {
@@ -541,7 +550,7 @@ async fn save_results_to_dynamodb(
 #[derive(Debug)]
 struct IngestionResults {
     input_key: String,
-    metadata: Option<FFProbeOutput>,
+    metadata: Option<SourceMetadata>,
     audio: Option<String>,
     keyframes: Option<Vec<String>>,
     silence: Option<Vec<Segment>>,
@@ -551,23 +560,38 @@ struct IngestionResults {
 }
 
 #[derive(Debug)]
-struct HlsUpload {
-    playlist_key: String,
-    segments: Vec<HLSEntry>,
+struct SourceMetadata {
+    probe: FFProbeOutput,
     video_frame_count: u64,
 }
 
-/// Publish the playlist, segments, and measured frame count together.
+/// Recording frame count belongs to the source metadata, including when
+/// only metadata is refreshed and no new HLS output is generated.
+fn source_metadata_fields(
+    metadata: &SourceMetadata,
+) -> [(&'static str, AttributeValue); 2] {
+    [
+        ("metadata", format_metadata(&metadata.probe)),
+        (
+            "video_frame_count",
+            AttributeValue::N(metadata.video_frame_count.to_string()),
+        ),
+    ]
+}
+
+#[derive(Debug)]
+struct HlsUpload {
+    playlist_key: String,
+    segments: Vec<HLSEntry>,
+}
+
+/// Publish the completed preview's playlist and segments together.
 /// Existing stream/project playlists still consume the segment array.
 fn transcode_metadata(
     transcode: HlsUpload,
-) -> [(&'static str, AttributeValue); 3] {
+) -> [(&'static str, AttributeValue); 2] {
     [
         ("hls_playlist", AttributeValue::S(transcode.playlist_key)),
-        (
-            "video_frame_count",
-            AttributeValue::N(transcode.video_frame_count.to_string()),
-        ),
         (
             "transcode",
             AttributeValue::L(
@@ -698,12 +722,15 @@ fn build_ingestion_version_plan(
         }
     };
 
+    let should_run_transcode_hls = should_run_step(STEP_TRANSCODE_HLS);
     IngestionVersionPlan {
         should_run_audio_upload: should_run_step(STEP_AUDIO_UPLOAD),
         should_run_keyframes: should_run_step(STEP_KEYFRAMES),
-        should_run_metadata: should_run_step(STEP_METADATA),
+        // Compare every new preview with a freshly measured source count.
+        should_run_metadata: should_run_step(STEP_METADATA)
+            || should_run_transcode_hls,
         should_run_silence: should_run_step(STEP_SILENCE),
-        should_run_transcode_hls: should_run_step(STEP_TRANSCODE_HLS),
+        should_run_transcode_hls,
         should_run_peaks: should_run_step(STEP_PEAKS),
     }
 }
@@ -736,12 +763,18 @@ fn upload_audio_to_s3(
 
 fn do_metadata_task(
     temp_file_path: String,
-) -> tokio::task::JoinHandle<FFProbeOutput> {
+) -> tokio::task::JoinHandle<SourceMetadata> {
     tokio::spawn(async move {
-        // Use ffprobe to get metadata about the video file
-        ffprobe::probe(&temp_file_path)
+        let probe = ffprobe::probe_with_frame_count(&temp_file_path)
             .await
-            .expect("failed to get metadata")
+            .expect("failed to get counted source metadata");
+        let video_frame_count = probe
+            .video_frame_count()
+            .expect("missing validated source video frame count");
+        SourceMetadata {
+            probe,
+            video_frame_count,
+        }
     })
 }
 
@@ -835,6 +868,7 @@ fn do_transcode_task(
     input_video_file_path: String,
     output_bucket: String,
     input_key: String,
+    source_video_frame_count: u64,
 ) -> tokio::task::JoinHandle<HlsUpload> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
@@ -851,6 +885,12 @@ fn do_transcode_task(
         )
         .await
         .expect("failed to transcode");
+
+        // The source probe is authoritative. A preview with a different count
+        // must fail before any of its output is uploaded or referenced.
+        transcode
+            .validate_video_frame_count(source_video_frame_count)
+            .expect("HLS must preserve the source video frame count");
 
         // A new step version publishes at new URLs so cached segments cannot
         // be mixed with the output of an earlier transcode version.
@@ -912,12 +952,11 @@ fn do_transcode_task(
             .await
             .expect("failed to upload HLS playlist");
 
-        // The caller only records the playlist, segment keys, measured frame
-        // count, and completed step version after all uploads have succeeded.
+        // The caller records these preview references and the independently
+        // measured source metadata after every requested step succeeds.
         HlsUpload {
             playlist_key,
             segments: transcode_keys,
-            video_frame_count: transcode.video_frame_count,
         }
     })
 }
@@ -968,20 +1007,63 @@ fn do_audio_peaks_task(
 #[cfg(test)]
 mod tests {
     use super::{
-        HLSEntry, HashMap, HlsUpload, STEP_TRANSCODE_HLS,
-        STEP_VERSION_TRANSCODE_HLS, build_ingestion_version_plan,
-        current_step_versions, transcode_metadata,
+        HLSEntry, HashMap, HlsUpload, STEP_METADATA, STEP_TRANSCODE_HLS,
+        STEP_VERSION_TRANSCODE_HLS, SourceMetadata,
+        build_ingestion_version_plan, current_step_versions,
+        source_metadata_fields, transcode_metadata,
     };
 
     #[test]
-    fn recording_hls_metadata_preserves_count_and_legacy_segments() {
+    fn source_metadata_publishes_exact_count_without_hls() {
+        let probe: super::FFProbeOutput =
+            serde_json::from_value(serde_json::json!({
+                "streams": [{
+                    "index": 0,
+                    "codec_type": "video",
+                    "nb_read_frames": "9007199254740991",
+                }],
+                "format": {
+                    "filename": "recording.mkv",
+                    "nb_streams": 1,
+                    "nb_programs": 0,
+                    "format_name": "matroska,webm",
+                    "format_long_name": "Matroska / WebM",
+                    "start_time": "0.000000",
+                    "probe_score": 100,
+                    "tags": {},
+                },
+            }))
+            .unwrap();
+        let video_frame_count = probe.video_frame_count().unwrap();
+        let fields: HashMap<_, _> = source_metadata_fields(&SourceMetadata {
+            probe,
+            video_frame_count,
+        })
+        .into_iter()
+        .collect();
+
+        assert_eq!(fields.len(), 2);
+        assert_eq!(
+            fields["video_frame_count"].as_n().unwrap(),
+            "9007199254740991",
+        );
+        let source = fields["metadata"].as_m().unwrap();
+        let video = source["streams"].as_l().unwrap()[0].as_m().unwrap();
+        assert_eq!(
+            video["nb_read_frames"].as_n().unwrap(),
+            "9007199254740991",
+        );
+        assert!(!fields.contains_key("hls_playlist"));
+    }
+
+    #[test]
+    fn recording_hls_metadata_preserves_legacy_segments_without_owning_count()
+    {
         let prefix = format!(
             "transcode/streams/session/recording.mkv/{STEP_VERSION_TRANSCODE_HLS}"
         );
         let fields: HashMap<_, _> = transcode_metadata(HlsUpload {
             playlist_key: format!("{prefix}/index.m3u8"),
-            // Exercise exact numeric serialization beyond 32-bit integers.
-            video_frame_count: 9_007_199_254_740_991,
             segments: vec![
                 HLSEntry {
                     path: format!("{prefix}/000.ts"),
@@ -996,14 +1078,11 @@ mod tests {
         .into_iter()
         .collect();
 
-        assert_eq!(fields.len(), 3);
+        assert_eq!(fields.len(), 2);
+        assert!(!fields.contains_key("video_frame_count"));
         assert_eq!(
             fields["hls_playlist"].as_s().unwrap(),
             &format!("{prefix}/index.m3u8"),
-        );
-        assert_eq!(
-            fields["video_frame_count"].as_n().unwrap(),
-            "9007199254740991",
         );
         let segments = fields["transcode"].as_l().unwrap();
         assert_eq!(segments.len(), 2);
@@ -1019,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_hls_version_only_reprocesses_the_transcode_step() {
+    fn hls_reprocessing_refreshes_source_count_and_keeps_other_steps() {
         let current = current_step_versions();
         for previous_version in ["v1.1.0", "v1.2.0"] {
             let mut stored = current.clone();
@@ -1033,10 +1112,43 @@ mod tests {
             assert!(plan.should_run_transcode_hls);
             assert!(!plan.should_run_audio_upload);
             assert!(!plan.should_run_keyframes);
-            assert!(!plan.should_run_metadata);
+            assert!(plan.should_run_metadata);
             assert!(!plan.should_run_silence);
             assert!(!plan.should_run_peaks);
         }
+    }
+
+    #[test]
+    fn older_metadata_can_be_recounted_without_regenerating_current_hls() {
+        let current = current_step_versions();
+        let mut stored = current.clone();
+        stored.insert(STEP_METADATA.to_string(), "v1.0.0".to_string());
+
+        let plan = build_ingestion_version_plan(&stored, &current);
+
+        assert!(plan.should_run_metadata);
+        assert!(!plan.should_run_transcode_hls);
+        assert!(!plan.should_run_audio_upload);
+        assert!(!plan.should_run_keyframes);
+        assert!(!plan.should_run_silence);
+        assert!(!plan.should_run_peaks);
+    }
+
+    #[test]
+    fn previous_recording_metadata_and_hls_versions_both_reprocess() {
+        let current = current_step_versions();
+        let mut stored = current.clone();
+        stored.insert(STEP_METADATA.to_string(), "v1.0.0".to_string());
+        stored.insert(STEP_TRANSCODE_HLS.to_string(), "v1.2.0".to_string());
+
+        let plan = build_ingestion_version_plan(&stored, &current);
+
+        assert!(plan.should_run_metadata);
+        assert!(plan.should_run_transcode_hls);
+        assert!(!plan.should_run_audio_upload);
+        assert!(!plan.should_run_keyframes);
+        assert!(!plan.should_run_silence);
+        assert!(!plan.should_run_peaks);
     }
 
     #[test]
