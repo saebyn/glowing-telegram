@@ -11,7 +11,7 @@
 //     let model: AccessTokenResponse = serde_json::from_str(&json).unwrap();
 // }
 
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -730,8 +730,7 @@ pub enum StreamWidgetType {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubscribeChatRequest {
-}
+pub struct SubscribeChatRequest {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscribeChatResponse {
@@ -810,6 +809,10 @@ pub struct VideoClip {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<String>,
 
+    /// The raw output-bucket S3 key of the completed recording-local HLS VOD playlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hls_playlist: Option<String>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
@@ -839,6 +842,11 @@ pub struct VideoClip {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcription: Option<Transcription>,
+
+    /// The exact video frame count from the completed frame-preserving HLS transcode of the
+    /// recording's first video stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_frame_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

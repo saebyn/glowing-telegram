@@ -59,6 +59,16 @@
 			"description": "The path to the audio file extracted from the video clip.",
 			"type": "string"
 		},
+		"hls_playlist": {
+			"description": "The raw output-bucket S3 key of the completed recording-local HLS VOD playlist.",
+			"type": "string"
+		},
+		"video_frame_count": {
+			"description": "The exact video frame count from the completed frame-preserving HLS transcode of the recording's first video stream.",
+			"type": "integer",
+			"minimum": 1,
+			"maximum": 9007199254740991
+		},
 		"silence": {
 			"type": "array",
 			"description": "The list of detected silence intervals in the video clip.",

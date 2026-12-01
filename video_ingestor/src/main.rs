@@ -28,7 +28,7 @@ const STEP_VERSION_AUDIO_UPLOAD: &str = "v1.0.0";
 const STEP_VERSION_KEYFRAMES: &str = "v1.0.0";
 const STEP_VERSION_METADATA: &str = "v1.0.0";
 const STEP_VERSION_SILENCE: &str = "v1.0.0";
-const STEP_VERSION_TRANSCODE_HLS: &str = "v1.2.0";
+const STEP_VERSION_TRANSCODE_HLS: &str = "v1.3.0";
 const STEP_VERSION_PEAKS: &str = "v1.0.0";
 const LEGACY_GLOBAL_INGESTION_VERSION: &str = "v1.1.0";
 
@@ -554,15 +554,20 @@ struct IngestionResults {
 struct HlsUpload {
     playlist_key: String,
     segments: Vec<HLSEntry>,
+    video_frame_count: u64,
 }
 
-/// Publish both views of a completed transcode in the same metadata update.
+/// Publish the playlist, segments, and measured frame count together.
 /// Existing stream/project playlists still consume the segment array.
 fn transcode_metadata(
     transcode: HlsUpload,
-) -> [(&'static str, AttributeValue); 2] {
+) -> [(&'static str, AttributeValue); 3] {
     [
         ("hls_playlist", AttributeValue::S(transcode.playlist_key)),
+        (
+            "video_frame_count",
+            AttributeValue::N(transcode.video_frame_count.to_string()),
+        ),
         (
             "transcode",
             AttributeValue::L(
@@ -907,11 +912,12 @@ fn do_transcode_task(
             .await
             .expect("failed to upload HLS playlist");
 
-        // The caller only records the playlist, segment keys, and completed
-        // step version after all uploads have succeeded.
+        // The caller only records the playlist, segment keys, measured frame
+        // count, and completed step version after all uploads have succeeded.
         HlsUpload {
             playlist_key,
             segments: transcode_keys,
+            video_frame_count: transcode.video_frame_count,
         }
     })
 }
@@ -963,15 +969,19 @@ fn do_audio_peaks_task(
 mod tests {
     use super::{
         HLSEntry, HashMap, HlsUpload, STEP_TRANSCODE_HLS,
-        build_ingestion_version_plan, current_step_versions,
-        transcode_metadata,
+        STEP_VERSION_TRANSCODE_HLS, build_ingestion_version_plan,
+        current_step_versions, transcode_metadata,
     };
 
     #[test]
-    fn recording_playlist_and_legacy_segments_share_a_metadata_update() {
-        let prefix = "transcode/streams/session/recording.mkv/v1.2.0";
+    fn recording_hls_metadata_preserves_count_and_legacy_segments() {
+        let prefix = format!(
+            "transcode/streams/session/recording.mkv/{STEP_VERSION_TRANSCODE_HLS}"
+        );
         let fields: HashMap<_, _> = transcode_metadata(HlsUpload {
             playlist_key: format!("{prefix}/index.m3u8"),
+            // Exercise exact numeric serialization beyond 32-bit integers.
+            video_frame_count: 9_007_199_254_740_991,
             segments: vec![
                 HLSEntry {
                     path: format!("{prefix}/000.ts"),
@@ -986,14 +996,20 @@ mod tests {
         .into_iter()
         .collect();
 
+        assert_eq!(fields.len(), 3);
         assert_eq!(
             fields["hls_playlist"].as_s().unwrap(),
             &format!("{prefix}/index.m3u8"),
+        );
+        assert_eq!(
+            fields["video_frame_count"].as_n().unwrap(),
+            "9007199254740991",
         );
         let segments = fields["transcode"].as_l().unwrap();
         assert_eq!(segments.len(), 2);
         for (index, duration) in ["4", "0.25"].iter().enumerate() {
             let entry = segments[index].as_m().unwrap();
+            assert_eq!(entry.len(), 2);
             assert_eq!(
                 entry["path"].as_s().unwrap(),
                 &format!("{prefix}/{index:03}.ts"),
@@ -1005,17 +1021,22 @@ mod tests {
     #[test]
     fn previous_hls_version_only_reprocesses_the_transcode_step() {
         let current = current_step_versions();
-        let mut stored = current.clone();
-        stored.insert(STEP_TRANSCODE_HLS.to_string(), "v1.1.0".to_string());
+        for previous_version in ["v1.1.0", "v1.2.0"] {
+            let mut stored = current.clone();
+            stored.insert(
+                STEP_TRANSCODE_HLS.to_string(),
+                previous_version.to_string(),
+            );
 
-        let plan = build_ingestion_version_plan(&stored, &current);
+            let plan = build_ingestion_version_plan(&stored, &current);
 
-        assert!(plan.should_run_transcode_hls);
-        assert!(!plan.should_run_audio_upload);
-        assert!(!plan.should_run_keyframes);
-        assert!(!plan.should_run_metadata);
-        assert!(!plan.should_run_silence);
-        assert!(!plan.should_run_peaks);
+            assert!(plan.should_run_transcode_hls);
+            assert!(!plan.should_run_audio_upload);
+            assert!(!plan.should_run_keyframes);
+            assert!(!plan.should_run_metadata);
+            assert!(!plan.should_run_silence);
+            assert!(!plan.should_run_peaks);
+        }
     }
 
     #[test]

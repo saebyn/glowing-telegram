@@ -53,6 +53,8 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     // PCM avoids negative AAC priming timestamps in the source. The video
     // starts slightly after the audio; implicit CFR synchronization used to
     // duplicate its first frame and shift every subsequent preview frame.
+    // The audio also outlasts the video, so container duration cannot supply
+    // the video's frame count.
     let source = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -65,7 +67,7 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=1000:sample_rate=48000:duration=4.5",
+            "sine=frequency=1000:sample_rate=48000:duration=5",
             "-vf",
             "setpts=PTS+2",
             "-af",
@@ -96,6 +98,21 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     let source_frames = video_timestamps(&source_path).await;
     assert_eq!(source_frames.len(), 270);
     assert!(source_frames[0] > 0.02, "fixture must start after zero");
+    let source_metadata =
+        gt_ffmpeg::ffprobe::probe(source_path.to_str().unwrap())
+            .await
+            .expect("probe source recording");
+    let container_duration = f64::from(
+        source_metadata
+            .format
+            .duration
+            .expect("source container duration"),
+    );
+    let video_duration = source_frames.len() as f64 / 60.0;
+    assert!(
+        container_duration > video_duration + 0.4,
+        "the audio tail must make container duration exceed the video span",
+    );
 
     let hls = gt_ffmpeg::transcode::hls(
         hls_directory.to_str().unwrap(),
@@ -106,6 +123,16 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     .expect("transcode recording");
     let preview_frames = video_timestamps(Path::new(&hls.playlist_path)).await;
 
+    assert_eq!(
+        hls.video_frame_count,
+        u64::try_from(source_frames.len()).expect("source frame count"),
+        "the reported count must match the recording's decoded video frames",
+    );
+    assert_eq!(
+        hls.video_frame_count,
+        u64::try_from(preview_frames.len()).expect("preview frame count"),
+        "the reported count must match the preview's decoded video frames",
+    );
     assert_eq!(
         preview_frames.len(),
         source_frames.len(),
@@ -152,4 +179,71 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
     let duration: f64 =
         hls.segments.iter().map(|segment| segment.duration).sum();
     assert!((duration - 4.5).abs() < 0.001);
+}
+
+#[tokio::test]
+#[ignore = "requires installed ffmpeg and ffprobe"]
+async fn recording_hls_counts_a_single_frame_at_a_rational_rate() {
+    let temp = tempfile::tempdir().expect("temporary media directory");
+    let source_path = temp.path().join("single-frame.mkv");
+    let hls_directory = temp.path().join("hls");
+    tokio::fs::create_dir(&hls_directory)
+        .await
+        .expect("HLS directory");
+
+    // A single frame distinguishes a count from a zero-based frame index.
+    // Use a rational rate and no audio so neither duration nor audio output
+    // can stand in for the number of decoded video frames.
+    let source = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=30000/1001",
+            "-frames:v",
+            "1",
+            "-fps_mode:v",
+            "passthrough",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+        ])
+        .arg(&source_path)
+        .output()
+        .await
+        .expect("generate single-frame recording");
+    assert!(
+        source.status.success(),
+        "source generation failed: {}",
+        String::from_utf8_lossy(&source.stderr),
+    );
+
+    let source_frames = video_timestamps(&source_path).await;
+    assert_eq!(source_frames.len(), 1);
+
+    let hls = gt_ffmpeg::transcode::hls(
+        hls_directory.to_str().unwrap(),
+        source_path.to_str().unwrap(),
+        None,
+    )
+    .await
+    .expect("transcode single-frame recording");
+    let preview_frames = video_timestamps(Path::new(&hls.playlist_path)).await;
+
+    assert_eq!(hls.video_frame_count, 1);
+    assert_eq!(
+        hls.video_frame_count,
+        u64::try_from(source_frames.len()).expect("source frame count"),
+    );
+    assert_eq!(
+        hls.video_frame_count,
+        u64::try_from(preview_frames.len()).expect("preview frame count"),
+        "the final encoded frame must be included in the reported count",
+    );
 }

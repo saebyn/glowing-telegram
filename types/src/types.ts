@@ -594,7 +594,11 @@ export interface VideoClip {
      * The path to the audio file extracted from the video clip.
      */
     audio?: string;
-    id?:    string;
+    /**
+     * The raw output-bucket S3 key of the completed recording-local HLS VOD playlist.
+     */
+    hls_playlist?: string;
+    id?:           string;
     /**
      * The S3 key of the video clip.
      */
@@ -615,6 +619,11 @@ export interface VideoClip {
     stream_id?:     string;
     summary?:       Summary;
     transcription?: Transcription;
+    /**
+     * The exact video frame count from the completed frame-preserving HLS transcode of the
+     * recording's first video stream.
+     */
+    video_frame_count?: number;
 }
 
 export interface Metadata {
