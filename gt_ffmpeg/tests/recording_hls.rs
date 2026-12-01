@@ -185,7 +185,8 @@ async fn recording_hls_preserves_frames_with_a_nonzero_video_start() {
 #[ignore = "requires installed ffmpeg and ffprobe"]
 async fn recording_hls_counts_a_single_frame_at_a_rational_rate() {
     let temp = tempfile::tempdir().expect("temporary media directory");
-    let source_path = temp.path().join("single-frame.mkv");
+    // Unlike one-frame MKV, MP4 supplies format.start_time for our probe model.
+    let source_path = temp.path().join("single-frame.mp4");
     let hls_directory = temp.path().join("hls");
     tokio::fs::create_dir(&hls_directory)
         .await
