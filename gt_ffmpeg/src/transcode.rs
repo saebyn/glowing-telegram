@@ -1,6 +1,10 @@
-use tokio::process::Command;
+use std::process::Stdio;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
-use crate::ffprobe;
+use crate::ffprobe::{self, MAX_VIDEO_FRAME_COUNT};
 
 type Result<T> =
     std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -16,16 +20,39 @@ pub struct HLSOutput {
     /// Local path of the complete media playlist, with relative segment URIs.
     pub playlist_path: String,
     pub segments: Vec<HLSEntry>,
+    /// Video frames emitted by the completed HLS encode. Compare this with
+    /// the independently measured source count before publishing the preview.
+    pub video_frame_count: u64,
+}
+
+impl HLSOutput {
+    /// Require the preview to preserve the source recording's frame count.
+    ///
+    /// # Errors
+    /// Rejects an invalid source count or a preview with a different count.
+    pub fn validate_video_frame_count(&self, source_count: u64) -> Result<()> {
+        if source_count == 0 || source_count > MAX_VIDEO_FRAME_COUNT {
+            return Err("source video frame count must be a positive safe JSON integer".into());
+        }
+        if self.video_frame_count != source_count {
+            return Err(format!(
+                "HLS video frame count {} does not match source count {source_count}",
+                self.video_frame_count,
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// Transcode a video into HLS format.
-/// Return the generated VOD playlist and its segment files.
+/// Return the generated VOD playlist, its segment files, and video frame count.
 /// # Arguments
 /// * `temp_dir` - The temporary directory to store the transcoded files.
 /// * `input` - The input video file.
 /// * `offset` - The offset in seconds to treat the input video as starting from.
 /// # Returns
-/// The playlist path and segment paths and durations in the temporary directory.
+/// The playlist path, segment paths and durations, and exact video frame count.
 /// # Errors
 /// This function will return an error if the transcoding process fails.
 #[tracing::instrument]
@@ -54,6 +81,11 @@ pub async fn hls(
 
     command
         .arg("-hide_banner") // hides FFmpeg banners for cleaner logs
+        .arg("-nostdin") // interactive quit must not publish a partial recording
+        .arg("-nostats")
+        .arg("-xerror") // fail instead of publishing output after media errors
+        .arg("-progress")
+        .arg("pipe:1") // reserve stdout for machine-readable progress
         .arg("-i") // flag to specify input video file
         .arg(input); // input video file
 
@@ -109,7 +141,7 @@ pub async fn hls(
             .arg("2");
     }
 
-    let output = command
+    let mut child = command
         .arg("-f") // sets output format
         .arg("hls")
         .arg("-hls_playlist_type")
@@ -121,29 +153,123 @@ pub async fn hls(
         .arg("-hls_segment_filename") // naming pattern for segments
         .arg(hls_segment_format)
         .arg(hls_playlist_path.clone())
-        // inherit stdout and stderr from the parent process, so that
-        // FFmpeg output is displayed in the console
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .await?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
 
-    if !output.status.success() {
-        return Err(format!(
-            "HLS transcode failed with status {}",
-            output.status
-        )
-        .into());
+    // Drain progress continuously so long recordings do not accumulate logs
+    // in memory or block the encoder on a full pipe. This pipeline maps exactly
+    // one video stream and uses libx264, so the final counter measures encoded
+    // preview frames. The ingestor compares it with its source-probe count;
+    // it does not use this output counter as source metadata.
+    let stdout = child.stdout.take().ok_or("missing FFmpeg progress pipe")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut progress = HlsProgress::default();
+    while let Some(line) = lines.next_line().await? {
+        progress.push_line(&line)?;
     }
+
+    let status = child.wait().await?;
+    if !status.success() {
+        return Err(
+            format!("HLS transcode failed with status {}", status).into()
+        );
+    }
+    let video_frame_count = progress.finish()?;
 
     // read the HLS playlist to get the list of transcoded files and their durations
     let playlist = tokio::fs::read_to_string(&hls_playlist_path).await?;
     let segments = parse_hls_playlist(temp_dir, &playlist)?;
+    tracing::info!(video_frame_count, "Completed recording HLS transcode");
 
     Ok(HLSOutput {
         playlist_path: hls_playlist_path,
         segments,
+        video_frame_count,
     })
+}
+
+/// Read FFmpeg's `-progress` records without accepting a partial last record
+/// or borrowing counters from an earlier one. Only the terminal record can
+/// supply the count, and a successful process exit is required separately.
+#[derive(Default)]
+struct HlsProgress {
+    frame: Option<u64>,
+    dup_frames: Option<u64>,
+    drop_frames: Option<u64>,
+    completed_frame_count: Option<u64>,
+}
+
+impl HlsProgress {
+    fn push_line(&mut self, line: &str) -> Result<()> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(());
+        }
+        if self.completed_frame_count.is_some() {
+            return Err(
+                "FFmpeg progress continued after its terminal record".into()
+            );
+        }
+
+        let (key, value) =
+            line.split_once('=').ok_or("invalid FFmpeg progress line")?;
+        let key = key.trim();
+        let value = value.trim();
+
+        if key == "progress" {
+            match value {
+                "continue" => {
+                    self.frame = None;
+                    self.dup_frames = None;
+                    self.drop_frames = None;
+                }
+                "end" => {
+                    let frame =
+                        self.frame.ok_or("missing final video frame count")?;
+                    if frame == 0 || frame > MAX_VIDEO_FRAME_COUNT {
+                        return Err("final video frame count must be a positive safe JSON integer".into());
+                    }
+                    if self.dup_frames != Some(0)
+                        || self.drop_frames != Some(0)
+                    {
+                        return Err("final progress must confirm no duplicated or dropped video frames".into());
+                    }
+                    self.completed_frame_count = Some(frame);
+                }
+                _ => return Err("invalid FFmpeg progress state".into()),
+            }
+            return Ok(());
+        }
+
+        let counter = match key {
+            "frame" => &mut self.frame,
+            "dup_frames" => &mut self.dup_frames,
+            "drop_frames" => &mut self.drop_frames,
+            _ => return Ok(()),
+        };
+        if counter.is_some() {
+            return Err(
+                format!("duplicate FFmpeg progress counter: {key}").into()
+            );
+        }
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(
+                format!("invalid FFmpeg progress counter: {key}").into()
+            );
+        }
+        *counter = Some(value.parse()?);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<u64> {
+        self.completed_frame_count.ok_or_else(|| {
+            "missing complete final FFmpeg progress record".into()
+        })
+    }
 }
 
 /// Read only the complete, relative-URI MPEG-TS playlists produced above.
@@ -259,7 +385,127 @@ fn build_joined_four_channel_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_joined_four_channel_output, parse_hls_playlist};
+    use super::{
+        HLSOutput, HlsProgress, MAX_VIDEO_FRAME_COUNT, Result,
+        build_joined_four_channel_output, parse_hls_playlist,
+    };
+
+    #[test]
+    fn validates_preview_count_against_independently_counted_source() {
+        let output = HLSOutput {
+            playlist_path: "recording/index.m3u8".to_string(),
+            segments: vec![],
+            video_frame_count: 270,
+        };
+
+        assert!(output.validate_video_frame_count(270).is_ok());
+        for source_count in [0, 269, 271, MAX_VIDEO_FRAME_COUNT + 1] {
+            assert!(output.validate_video_frame_count(source_count).is_err());
+        }
+    }
+
+    fn read_progress(progress: &str) -> Result<u64> {
+        let mut reader = HlsProgress::default();
+        for line in progress.lines() {
+            reader.push_line(line)?;
+        }
+        reader.finish()
+    }
+
+    #[test]
+    fn reads_only_the_completed_video_frame_count() {
+        let progress = "frame=0\nfps=0.00\ndup_frames=0\ndrop_frames=0\nprogress=continue\n\
+frame=122\nstream_0_0_q=24.0\ndup_frames=0\ndrop_frames=0\nprogress=continue\n\
+frame=  270\r\nfps=0.00\r\nbitrate=N/A\r\ntotal_size=N/A\r\n\
+out_time=00:00:05.000000\r\ndup_frames=0\r\ndrop_frames=0\r\n\
+speed=5.5x\r\nprogress=end\r\n\r\n";
+
+        assert_eq!(read_progress(progress).unwrap(), 270);
+    }
+
+    #[test]
+    fn accepts_one_frame_and_the_largest_exact_json_integer() {
+        for count in [1, MAX_VIDEO_FRAME_COUNT] {
+            let progress = format!(
+                "frame={count}\ndup_frames=0\ndrop_frames=0\nprogress=end\n"
+            );
+            assert_eq!(read_progress(&progress).unwrap(), count);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_incomplete_final_progress() {
+        for progress in [
+            "",
+            "frame=270\ndup_frames=0\ndrop_frames=0\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=continue\n",
+            "progress=end\n",
+            "dup_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndup_frames=0\nprogress=end\n",
+            // Final records cannot inherit a missing counter from earlier ones.
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=continue\ndup_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=continue\nframe=270\nprogress=end\n",
+        ] {
+            assert!(read_progress(progress).is_err(), "accepted {progress:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_final_video_frame_counts() {
+        for count in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1.5",
+            "NaN",
+            "N/A",
+            "1_000",
+            "9007199254740992",
+            "18446744073709551616",
+        ] {
+            let progress = format!(
+                "frame={count}\ndup_frames=0\ndrop_frames=0\nprogress=end\n"
+            );
+            assert!(read_progress(&progress).is_err(), "accepted {count:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_dropped_duplicated_or_invalid_frame_counters() {
+        for (duplicates, drops) in [
+            ("1", "0"),
+            ("0", "1"),
+            ("-1", "0"),
+            ("0", "1.0"),
+            ("N/A", "0"),
+            ("0", "18446744073709551616"),
+        ] {
+            let progress = format!(
+                "frame=270\ndup_frames={duplicates}\ndrop_frames={drops}\nprogress=end\n"
+            );
+            assert!(
+                read_progress(&progress).is_err(),
+                "accepted {progress:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_malformed_progress() {
+        for progress in [
+            "frame=270\nframe=271\ndup_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndup_frames=0\ndup_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame 270\ndup_frames=0\ndrop_frames=0\nprogress=end\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=unknown\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=end\nprogress=end\n",
+            "frame=270\ndup_frames=0\ndrop_frames=0\nprogress=end\nframe=271\n",
+        ] {
+            assert!(read_progress(progress).is_err(), "accepted {progress:?}");
+        }
+    }
 
     #[test]
     fn reads_recording_playlist_without_changing_segment_durations() {
