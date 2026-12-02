@@ -715,6 +715,9 @@ pub struct StreamWidget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamWidgetType {
+    #[serde(rename = "ad_timer")]
+    AdTimer,
+
     #[serde(rename = "bot_integration")]
     BotIntegration,
 
