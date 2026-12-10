@@ -18,6 +18,7 @@ group "all" {
     "twitch_lambda",
     "upload_video",
     "video_ingestor",
+    "recording_ingestor",
     "websocket_lambda",
     "widget_updater_lambda",
     "youtube_lambda",
@@ -53,6 +54,7 @@ group "batch2" {
     "render_job",
     "render_job_new",
     "video_ingestor",
+    "recording_ingestor",
   ]
 }
 
@@ -159,6 +161,13 @@ target "video_ingestor" {
   context = "."
   target = "video_ingestor"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/video-ingestor:latest"]
+}
+
+target "recording_ingestor" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "recording_ingestor"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/recording-ingestor:latest"]
 }
 
 target "youtube_lambda" {
