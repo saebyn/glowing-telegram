@@ -57,6 +57,10 @@ export class RecordingIngestion extends Construct {
 
     assertPrefix(props.sourcePrefix, 'sourcePrefix');
     assertPrefix(props.artifactsPrefix, 'artifactsPrefix');
+    const jobTimeout = props.jobTimeout ?? cdk.Duration.hours(6);
+    // Batch may retry twice. Allow both attempts to finish and report a
+    // terminal outcome instead of timing out the whole state machine first.
+    const executionTimeout = cdk.Duration.seconds(jobTimeout.toSeconds() * 2 + 3600);
 
     const role = new iam.Role(this, 'WorkerRole', {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
@@ -105,7 +109,7 @@ export class RecordingIngestion extends Construct {
     this.jobDefinition = new batch.EcsJobDefinition(this, 'JobDefinition', {
       container,
       parameters: { request: '<request>' },
-      timeout: props.jobTimeout ?? cdk.Duration.hours(6),
+      timeout: jobTimeout,
       retryAttempts: 2,
     });
 
@@ -168,7 +172,7 @@ export class RecordingIngestion extends Construct {
     this.stateMachine = new sfn.StateMachine(this, 'StateMachine', {
       stateMachineType: sfn.StateMachineType.STANDARD,
       definitionBody: sfn.DefinitionBody.fromChainable(definition),
-      timeout: props.jobTimeout ?? cdk.Duration.hours(6),
+      timeout: executionTimeout,
     });
 
     this.stateMachine.addToRolePolicy(
