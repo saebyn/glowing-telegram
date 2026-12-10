@@ -124,8 +124,8 @@ impl Store for AwsStore {
             .limit(50).consistent_read(true).send().await
             .map_err(|_| Fault::ServiceUnavailable)?;
         let records = response.items.unwrap_or_default().into_iter().map(|item| {
-            from_item::<Stored<ConnectionRecord>>(item)
-                .map(|stored| stored.data).map_err(|_| Fault::ServiceUnavailable)
+            let stored: Stored<ConnectionRecord> = from_item(item).map_err(|_| Fault::ServiceUnavailable)?;
+            Ok(stored.data)
         }).collect::<Result<Vec<_>>>()?;
         let cursor = response.last_evaluated_key.as_ref().and_then(|key| key.get("sk"))
             .and_then(|attr| attr.as_s().ok())
