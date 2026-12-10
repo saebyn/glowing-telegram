@@ -2,10 +2,11 @@
 
 `YouTubeConnections` (CDK: `lib/youtubeConnections.ts`) provides independent
 YouTube OAuth connection management. It is not instantiated in the existing
-application stack. It uses Lambda Python 3.13 and the Lambda-provided AWS SDK;
-no new image repository or changes to the existing OAuth or upload services
-are necessary. Ship the adjacent `youtubeConnections/handler.py` asset with
-the construct when distributing it.
+application stack. It uses one Rust Lambda container image with distinct management, credential
+and event-publisher roles. The legacy OAuth and upload services are unchanged.
+Provision the new image repository in RepoStack before publishing the image;
+the opt-in docker-bake target is intentionally outside existing default groups
+until the image repository is available.
 
 ## Composition
 
@@ -14,6 +15,7 @@ const connections = new YouTubeConnections(this, 'YouTubeConnections', {
   oauthClientSecret, // JSON: {"client_id": "...", "client_secret": "..."}
   redirectUri: 'https://example.com/oauth/youtube/callback',
   eventBus,
+  tagOrDigest: 'published-immutable-tag',
 });
 connections.grantManageConnections(hostApi);
 connections.grantUseConnection(uploadWorker);
@@ -40,7 +42,7 @@ Invoke the relevant function synchronously with a JSON object. The response
 is either `{"ok":true,"result":...}` or
 `{"ok":false,"error":{"code":"..."}}`. Handle invocation failures separately.
 All operations require `tenantId` (1–128 ASCII letters, digits, underscores,
-or hyphens). Connection and attempt IDs are canonical UUID strings.
+or hyphens). Connection and attempt IDs are UUID strings.
 
 | Management operation | Additional input | Result |
 | --- | --- | --- |
@@ -84,7 +86,7 @@ refresh token. If Google omits the refresh token, the attempt fails without
 replacing existing credentials. Reconnect must target the same channel.
 Connecting a different channel requires a new connection ID.
 
-Cached access tokens are reused until five minutes before expiration. Refresh
+The request and persistence schemas use Serde types; management and credential invocations are distinct request enums. Cached access tokens are reused until five minutes before expiration. Refresh
 is coordinated with a 90-second lease and optimistic conditional writes.
 Lifecycle revisions advance on connection, reconnect, grant failure, and
 disconnect; internal write versions also advance during refreshes. An
@@ -104,7 +106,7 @@ already in memory may remain valid until expiry.
 
 | Code | Meaning / action |
 | --- | --- |
-| INVALID_REQUEST, INVALID_OPERATION | Fix the request or use the proper function |
+| INVALID_REQUEST | Fix the request or use the proper function |
 | CONNECTION_NOT_FOUND | Unknown connection in this tenant |
 | CONNECTION_DISCONNECTED | Require explicit reconnect |
 | REAUTHORIZATION_REQUIRED, INSUFFICIENT_SCOPES | Request authorization; preserve pending application work |
@@ -147,15 +149,16 @@ No credentials or OAuth codes belong in lifecycle event payloads.
 From the repository root:
 
 ```sh
-python -m pip install boto3
-python -m unittest discover -s cdk/test -p youtube_connections_test.py -v
+cargo fmt -p youtube_connections -- --check
+cargo test -p youtube_connections
+cargo clippy -p youtube_connections --all-targets
 cd cdk
 npm ci
 npm run build
 npm test -- --runInBand youtubeConnections.test.ts
 ```
 
-The Python tests use local fakes for AWS and Google; the CDK test synthesizes
+The Rust tests use local fakes for AWS and Google; the CDK test synthesizes
 two instances and checks resource and invocation isolation. Before production
 use, validate real KMS context binding, DynamoDB conditional writes and stream
 delivery in a non-production deployment, with an authorized test Google
