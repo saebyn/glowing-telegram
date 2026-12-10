@@ -3,19 +3,11 @@ name: YouTube connection tests
 on:
   pull_request:
     paths:
+      - 'youtube_connections/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'cdk/lib/youtubeConnections.ts'
-      - 'cdk/lib/youtubeConnections/**'
       - 'cdk/test/youtubeConnections.test.ts'
-      - 'cdk/test/youtube_connections_test.py'
-      - 'cdk/package*.json'
-      - '.github/workflows/youtube-connections.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'cdk/lib/youtubeConnections.ts'
-      - 'cdk/lib/youtubeConnections/**'
-      - 'cdk/test/youtubeConnections.test.ts'
-      - 'cdk/test/youtube_connections_test.py'
       - 'cdk/package*.json'
       - '.github/workflows/youtube-connections.yml'
 
@@ -23,16 +15,28 @@ permissions:
   contents: read
 
 jobs:
-  connections:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable test -p youtube_connections
+      - run: cargo +stable clippy -p youtube_connections --all-targets
+      - name: Check formatting
+        run: cargo +stable fmt -p youtube_connections -- --check
+      - name: Collect resolved workspace lockfile for review
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: youtube-connections-cargo-lock
+          path: Cargo.lock
+
+  cdk:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-      - run: python -m pip install boto3
-      - run: python -m unittest discover -s cdk/test -p youtube_connections_test.py -v
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
