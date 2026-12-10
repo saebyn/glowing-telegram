@@ -17,8 +17,9 @@ implementation, or retention policy.
   object ownership; owns upload and source storage; tracks ingestion jobs;
   starts processing; consumes results; persists metadata; controls retention.
 - **Reusable construct**: takes the host's S3 buckets and completion
-  destination as CDK properties; creates least-privilege processing resources,
-  durable execution/retry machinery, and delivery of completion notifications.
+  destination as CDK properties; creates **new, isolated** functions, Batch
+  job definitions, orchestration, IAM roles, durable retries, and completion
+  notifications. It does not repurpose or reconfigure legacy resources.
 - **Processing worker**: reads a designated S3 source, creates media artifacts,
   and publishes a versioned result manifest. No DynamoDB or PostgreSQL access
   is required by the worker in this design.
@@ -27,9 +28,14 @@ implementation, or retention policy.
   results to its own persistence system. It is the only authoritative writer of
   the host's application metadata.
 
-Existing application integrations may continue to use their current metadata
-stores through adapters; the reusable worker need not support two database
-writers or replicate application rows.
+**Legacy deployments remain untouched.** Existing Lambda functions, Batch jobs,
+Step Functions, event triggers, DynamoDB persistence, and invocation contracts
+continue operating exactly as before. They are not migrated or switched to new
+adapters as part of this work. New reusable constructs create **separate runtime
+resources and worker entrypoints**. Their implementations may copy useful
+existing processing code or extract narrowly scoped libraries, provided that
+legacy behavior remains unchanged. Do not introduce a compatibility framework
+around the old application merely to share code.
 
 **The first scope is recording media preparation**: counted source metadata,
 frame-preserving standalone HLS, audio extraction, waveform peaks, keyframes,
@@ -49,10 +55,11 @@ The eventual CDK construct should accept at least:
 | `sourcePrefix` / `artifactPrefix` | Construct-level allowed key namespaces |
 | Processing settings | Explicit versioned settings for audio selection, HLS, silence, etc. |
 
-The construct should expose its processing state machine (or an equivalent
+The construct should expose its own processing state machine (or an equivalent
 narrowly scoped invoker) for trusted backend callers. It need not expose an HTTP
-endpoint. Neither S3 bucket nor completion destination is selected by an
-untrusted runtime request.
+endpoint. Its resources must be separately instantiated instead of attaching
+new triggers or permissions to the legacy deployment. Neither S3 bucket nor
+completion destination is selected by an untrusted runtime request.
 
 The host establishes an immutable, non-overwriting source key for every
 upload. Its authenticated backend validates that the source key, job, and
@@ -233,8 +240,9 @@ SQS redrive and Step Functions failure reporting), never silently dropped.
 
 The v1 worker may initially reprocess all recording-preparation steps for a new
 attempt. A later optimization may use a host-provided, verified previous
-manifest to plan incremental reruns. **No worker should fetch its step-version
-plan from DynamoDB implicitly.** New artifacts should use immutable,
+manifest to plan incremental reruns. **New reusable workers must not fetch their step-version
+plan from DynamoDB implicitly.** Legacy workers retain their current behavior.
+New artifacts should use immutable,
 attempt/version-scoped keys so an unsuccessful retry cannot replace already
 published results.
 
@@ -257,26 +265,27 @@ editing and rendering stop being available, or provide a future renderable
 intermediate or re-upload workflow. The reusable ingestion construct should
 not make this product decision.
 
-## Migration path (not implemented in this PR)
+## New implementation path (not implemented in this PR)
 
-1. Refactor `video_ingestor`: separate its existing `IngestionResults`
-   computation from `get_stored_ingestion_versions` and
-   `save_results_to_dynamodb`; produce the manifest instead of writing a
-   domain record. Preserve the existing exact-frame and HLS validation.
-2. Introduce the deployable recording-ingestion CDK construct, with host-supplied
-   buckets and notification queue; add retries, failure reporting, and
-   authorized per-job output paths.
-3. Keep a legacy adapter for DynamoDB-based operation, translating manifest
-   outputs into existing fields without duplicating results into another
-   database.
-4. Add a host integration that authorizes and dispatches jobs, consumes
-   completion events, and persists one native metadata record.
-5. Evolve separate contracts for transcription, summarization, and embedding
-   stages. `audio_transcriber` currently reads silence and duration from
-   DynamoDB and writes its transcript there; its next interface should instead
-   accept these inputs and return a durable result.
+1. **Create new worker entrypoints** for reusable recording preparation. Copy
+   the needed media-processing logic from existing workers where appropriate,
+   or extract narrowly scoped shared libraries without altering legacy
+   behavior. New workers accept explicit inputs and produce versioned results;
+   they do not depend on legacy DynamoDB records.
+2. **Create a new reusable CDK ingestion construct** that instantiates its own
+   isolated worker runtime, queue or state machine, permissions, artifact
+   storage integration, retries, and completion delivery. No existing Lambda
+   contract, trigger, Batch definition, or deployment is changed.
+3. **Connect an adopting host** by supplying its storage and result destination;
+   the host persists results in its own data model. New processing does not
+   perform DynamoDB/PostgreSQL dual writes.
+4. **Extend the new processing path** with independently scoped transcription,
+   summarization, and indexing as follow-up capabilities, reusing code where
+   useful rather than migrating legacy workers.
 
-Do not modify the existing deployed Lambda operation contract or legacy
-metadata writers until the new constructs and adapters are implemented and
-tested. Contract changes must update the Rust types, this document, and
-serialized fixtures/tests together.
+The existing application's video ingester, transcription handler, and metadata
+writers **must not be edited or redirected** as part of this project. They keep
+their current deployment and storage behavior until the existing application
+is intentionally retired through a separate decision. Contract changes must
+update the Rust types, this document, and serialization fixtures/tests
+together.
