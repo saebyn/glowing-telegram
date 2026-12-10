@@ -10,7 +10,7 @@ import * as sources from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
-import * as path from 'node:path';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
 
 export interface YouTubeConnectionsProps {
   /** JSON secret with client_id and client_secret for the registered OAuth app. */
@@ -18,6 +18,10 @@ export interface YouTubeConnectionsProps {
   /** Fixed OAuth redirect URI registered by the host; never supplied by callers. */
   readonly redirectUri: string;
   readonly eventBus: events.IEventBus;
+  /** Immutable tag or digest of the published Rust Lambda image. */
+  readonly tagOrDigest: string;
+  /** Override when the image is hosted in a different repository/account. */
+  readonly imageRepository?: ecr.IRepository;
 }
 
 /**
@@ -50,9 +54,10 @@ export default class YouTubeConnections extends Construct {
       description: 'Application-level encryption of YouTube connection credentials',
     });
 
-    const code = lambda.Code.fromAsset(path.join(__dirname, 'youtubeConnections'), {
-      exclude: ['**/__pycache__/**', '**/*.pyc'],
-    });
+    const repository = props.imageRepository ?? ecr.Repository.fromRepositoryName(
+      this, 'ImageRepository', 'glowing-telegram/youtube-connections',
+    );
+    const code = lambda.Code.fromEcrImage(repository, { tagOrDigest: props.tagOrDigest });
     const environment = {
       TABLE_NAME: table.tableName,
       TOKEN_KEY_ID: key.keyArn,
@@ -61,7 +66,7 @@ export default class YouTubeConnections extends Construct {
     };
     const newFunction = (
       name: string,
-      handler: string,
+      role: string,
       variables: Record<string, string>,
     ): lambda.Function => {
       const logGroup = new logs.LogGroup(this, name + 'Logs', {
@@ -69,18 +74,18 @@ export default class YouTubeConnections extends Construct {
         removalPolicy: cdk.RemovalPolicy.DESTROY,
       });
       return new lambda.Function(this, name, {
-        runtime: lambda.Runtime.PYTHON_3_13,
-        handler,
+        runtime: lambda.Runtime.FROM_IMAGE,
+        handler: lambda.Handler.FROM_IMAGE,
         code,
-        environment: variables,
+        environment: { ...variables, SERVICE_ROLE: role },
         timeout: cdk.Duration.seconds(45),
         memorySize: 256,
         logGroup,
       });
     };
 
-    const management = newFunction('Management', 'handler.management_handler', environment);
-    const credentials = newFunction('Credentials', 'handler.credentials_handler', environment);
+    const management = newFunction('Management', 'management', environment);
+    const credentials = newFunction('Credentials', 'credentials', environment);
     // The two functions have independent IAM roles. Callers only invoke the
     // operations they need; they never receive table or KMS permissions.
     for (const fn of [management, credentials]) {
@@ -115,7 +120,7 @@ export default class YouTubeConnections extends Construct {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
-    const publisher = newFunction('Publisher', 'handler.events_handler', {
+    const publisher = newFunction('Publisher', 'events', {
       EVENT_BUS_NAME: props.eventBus.eventBusName,
     });
     props.eventBus.grantPutEventsTo(publisher);
