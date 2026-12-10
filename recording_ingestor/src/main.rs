@@ -1,0 +1,361 @@
+//! Independent recording-preparation worker.
+//!
+//! It reads one authorized S3 recording, validates exact source identity,
+//! emits frame-preserving HLS and source metadata, then writes a versioned
+//! result manifest *last*. No legacy DynamoDB records or Lambda handlers are
+//! involved. The first runtime iteration intentionally covers metadata and HLS;
+//! other optional media artifacts will be added in subsequent changes.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use aws_config::BehaviorVersion;
+use aws_sdk_s3::Client as S3Client;
+use aws_sdk_s3::primitives::ByteStream;
+use gt_ffmpeg::{ffprobe, transcode};
+use tokio::io::AsyncWriteExt;
+use types::ingestion::{
+    IngestionArtifacts, IngestionContractVersion, IngestionMetadata,
+    RecordingIngestionManifest, RecordingIngestionRequest,
+};
+
+const METADATA_VERSION: &str = "v1.1.0";
+const HLS_VERSION: &str = "v1.3.0";
+
+#[derive(Debug)]
+struct Config {
+    source_bucket: String,
+    artifacts_bucket: String,
+    source_prefix: String,
+    artifacts_prefix: String,
+}
+
+impl Config {
+    fn from_env() -> Result<Self> {
+        let source_bucket = env::var("SOURCE_BUCKET").context("SOURCE_BUCKET missing")?;
+        let artifacts_bucket = env::var("ARTIFACTS_BUCKET").context("ARTIFACTS_BUCKET missing")?;
+        let source_prefix = env::var("SOURCE_PREFIX").context("SOURCE_PREFIX missing")?;
+        let artifacts_prefix = env::var("ARTIFACTS_PREFIX").context("ARTIFACTS_PREFIX missing")?;
+        for (name, value) in [
+            ("SOURCE_BUCKET", source_bucket.as_str()),
+            ("ARTIFACTS_BUCKET", artifacts_bucket.as_str()),
+        ] {
+            ensure!(!value.trim().is_empty(), "{name} is empty");
+        }
+        for (name, value) in [
+            ("SOURCE_PREFIX", source_prefix.as_str()),
+            ("ARTIFACTS_PREFIX", artifacts_prefix.as_str()),
+        ] {
+            ensure!(safe_prefix(value), "{name} is not a safe nonempty key prefix");
+        }
+        Ok(Self {
+            source_bucket,
+            artifacts_bucket,
+            source_prefix,
+            artifacts_prefix,
+        })
+    }
+}
+
+/// A namespace prefix is never empty and has no unsafe path components.
+fn safe_prefix(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains(['\\', '\0'])
+        && value.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// IDs are opaque to processing but must be safe if used as key components.
+fn safe_key_component(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn artifact_root(config: &Config, request: &RecordingIngestionRequest) -> Result<String> {
+    for (label, id) in [
+        ("tenant ID", request.tenant_id.as_str()),
+        ("recording ID", request.recording_id.as_str()),
+        ("job ID", request.job_id.as_str()),
+    ] {
+        ensure!(safe_key_component(id), "invalid {label} for artifact namespace");
+    }
+    ensure!(
+        request.source.key.starts_with(&format!("{}/", config.source_prefix)),
+        "source key is outside the configured source prefix"
+    );
+    Ok(format!(
+        "{}/{}/{}/{}",
+        config.artifacts_prefix, request.tenant_id, request.recording_id, request.job_id
+    ))
+}
+
+async fn verify_source(
+    s3: &S3Client,
+    config: &Config,
+    request: &RecordingIngestionRequest,
+) -> Result<()> {
+    let response = s3
+        .head_object()
+        .bucket(&config.source_bucket)
+        .key(&request.source.key)
+        .send()
+        .await
+        .context("source object not available for ingestion")?;
+    let length = response
+        .content_length()
+        .context("source object has no size")?;
+    let size = u64::try_from(length).context("source object has invalid size")?;
+    ensure!(
+        size == request.source.size_bytes,
+        "source size changed after ingestion request"
+    );
+    ensure!(
+        response.e_tag() == Some(request.source.etag.as_str()),
+        "source ETag changed after ingestion request"
+    );
+    Ok(())
+}
+
+async fn download_source(
+    s3: &S3Client,
+    config: &Config,
+    request: &RecordingIngestionRequest,
+    path: &Path,
+) -> Result<()> {
+    let response = s3
+        .get_object()
+        .bucket(&config.source_bucket)
+        .key(&request.source.key)
+        .if_match(&request.source.etag)
+        .send()
+        .await
+        .context("source changed or expired before download")?;
+    let mut reader = response.body.into_async_read();
+    let mut output = tokio::fs::File::create(path).await?;
+    let size = tokio::io::copy(&mut reader, &mut output).await?;
+    output.flush().await?;
+    ensure!(
+        size == request.source.size_bytes,
+        "downloaded source length does not match the upload"
+    );
+    Ok(())
+}
+
+async fn upload_file(
+    s3: &S3Client,
+    bucket: &str,
+    key: &str,
+    path: &Path,
+    content_type: &str,
+) -> Result<()> {
+    s3.put_object()
+        .bucket(bucket)
+        .key(key)
+        .content_type(content_type)
+        .body(ByteStream::from_path(path).await?)
+        .send()
+        .await
+        .with_context(|| format!("could not upload output artifact {key}"))?;
+    Ok(())
+}
+
+async fn process(
+    s3: &S3Client,
+    config: &Config,
+    request: &RecordingIngestionRequest,
+) -> Result<String> {
+    request.validate().map_err(|message| anyhow::anyhow!("{message}"))?;
+    let root = artifact_root(config, request)?;
+    verify_source(s3, config, request).await?;
+
+    let temp = tempfile::tempdir()?;
+    let source_path = temp.path().join("source.recording");
+    download_source(s3, config, request, &source_path).await?;
+    let source_str = source_path.to_str().context("source path is not UTF-8")?;
+
+    // Read and decode every source video frame; do not derive frame count from
+    // container duration or nominal frame rate.
+    let metadata = ffprobe::probe_with_frame_count(source_str)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .context("source frame-count probe failed")?;
+    let frame_count = metadata
+        .video_frame_count()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let duration = metadata.format.duration.map(f64::from);
+    let ffprobe_metadata = serde_json::to_value(&metadata)?;
+
+    // The current helper validates complete output, its terminal frame count,
+    // and zero duplicated or dropped frames. Validate the independent source
+    // count before publishing any preview objects.
+    let hls_dir = temp.path().join("hls");
+    tokio::fs::create_dir(&hls_dir).await?;
+    let hls = transcode::hls(
+        hls_dir.to_str().context("HLS path is not UTF-8")?,
+        source_str,
+        None,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))
+    .context("HLS transcode failed")?;
+    hls.validate_video_frame_count(frame_count)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let hls_prefix = format!("{root}/hls/{HLS_VERSION}");
+    for segment in &hls.segments {
+        let file_path = Path::new(&segment.path);
+        let name = file_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("invalid HLS segment name")?;
+        ensure!(name.ends_with(".ts") && safe_key_component(name.trim_end_matches(".ts")),
+            "invalid HLS segment filename");
+        let key = format!("{hls_prefix}/{name}");
+        upload_file(
+            s3,
+            &config.artifacts_bucket,
+            &key,
+            file_path,
+            "video/MP2T",
+        )
+        .await?;
+    }
+
+    let hls_playlist_key = format!("{hls_prefix}/index.m3u8");
+    upload_file(
+        s3,
+        &config.artifacts_bucket,
+        &hls_playlist_key,
+        Path::new(&hls.playlist_path),
+        "application/vnd.apple.mpegurl",
+    )
+    .await?;
+
+    let manifest = RecordingIngestionManifest {
+        contract_version: IngestionContractVersion::V1,
+        tenant_id: request.tenant_id.clone(),
+        recording_id: request.recording_id.clone(),
+        job_id: request.job_id.clone(),
+        source: request.source.clone(),
+        metadata: IngestionMetadata {
+            frame_count,
+            duration_seconds: duration,
+            ffprobe_metadata,
+        },
+        artifacts: IngestionArtifacts {
+            hls_playlist_key,
+            audio_key: None,
+            waveform_key: None,
+            keyframes: Vec::new(),
+            silence_intervals: Vec::new(),
+        },
+        ingestion_versions: BTreeMap::from([
+            ("metadata".to_string(), METADATA_VERSION.to_string()),
+            ("transcode_hls".to_string(), HLS_VERSION.to_string()),
+        ]),
+    };
+    manifest
+        .validate_against(request)
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
+
+    // This is the commit record for successful processing. The Step Functions
+    // job may only report success after the manifest PUT has completed.
+    let manifest_key = format!("{root}/result.json");
+    s3.put_object()
+        .bucket(&config.artifacts_bucket)
+        .key(&manifest_key)
+        .content_type("application/json")
+        .body(ByteStream::from(serde_json::to_vec(&manifest)?))
+        .send()
+        .await
+        .context("failed to write result manifest")?;
+    Ok(manifest_key)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let mut args = env::args();
+    let _program = args.next();
+    let request_json = args.next().context("usage: recording_ingestor '<request-json>'")?;
+    if args.next().is_some() {
+        bail!("expected exactly one JSON request argument");
+    }
+    let request: RecordingIngestionRequest =
+        serde_json::from_str(&request_json).context("invalid ingestion request")?;
+    let config = Config::from_env()?;
+    let aws_config = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    let s3 = S3Client::new(&aws_config);
+
+    let manifest_key = process(&s3, &config, &request).await?;
+    tracing::info!(
+        job_id = %request.job_id,
+        manifest_key = %manifest_key,
+        "recording preparation completed"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types::ingestion::IngestionSource;
+
+    fn config() -> Config {
+        Config {
+            source_bucket: "incoming".to_string(),
+            artifacts_bucket: "processed".to_string(),
+            source_prefix: "uploads".to_string(),
+            artifacts_prefix: "jobs".to_string(),
+        }
+    }
+
+    fn request() -> RecordingIngestionRequest {
+        RecordingIngestionRequest {
+            contract_version: IngestionContractVersion::V1,
+            tenant_id: "tenant-1".to_string(),
+            recording_id: "recording-1".to_string(),
+            job_id: "job-1".to_string(),
+            source: IngestionSource {
+                key: "uploads/tenant-1/recording-1/source.mkv".to_string(),
+                size_bytes: 100,
+                etag: "\"etag\"".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn refuses_unsafe_job_ids_and_source_namespace_escape() {
+        assert_eq!(
+            artifact_root(&config(), &request()).unwrap(),
+            "jobs/tenant-1/recording-1/job-1"
+        );
+        let mut input = request();
+        input.job_id = "../other".to_string();
+        assert!(artifact_root(&config(), &input).is_err());
+
+        let mut input = request();
+        input.source.key = "other/tenant-1/file.mkv".to_string();
+        assert!(artifact_root(&config(), &input).is_err());
+    }
+
+    #[test]
+    fn prefixes_must_be_safe_and_nonempty() {
+        for invalid in ["", "/", "uploads/", "/uploads", "a//b", "a/../b", "a\\b"] {
+            assert!(!safe_prefix(invalid), "{invalid}");
+        }
+        assert!(safe_prefix("uploads"));
+        assert!(safe_prefix("artifacts/jobs"));
+        assert!(safe_key_component("ten-ant_123"));
+        assert!(!safe_key_component("tenant/123"));
+        assert!(!safe_key_component("abc.def"));
+    }
+}
