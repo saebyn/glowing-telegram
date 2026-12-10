@@ -2,6 +2,8 @@ mod contracts;
 mod oauth;
 mod service;
 mod storage;
+#[cfg(test)]
+mod service_tests;
 
 use std::{env, sync::Arc, time::Duration};
 
