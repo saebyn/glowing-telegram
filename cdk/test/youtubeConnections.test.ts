@@ -13,6 +13,7 @@ test('two independent instances provision isolated resources without public APIs
     oauthClientSecret: secret,
     redirectUri: 'https://host.example/callback',
     eventBus: bus,
+    tagOrDigest: 'test-tag',
   };
   const first = new YouTubeConnections(stack, 'First', props);
   new YouTubeConnections(stack, 'Second', props);
@@ -44,17 +45,18 @@ test('two independent instances provision isolated resources without public APIs
   });
   template.hasResourceProperties('AWS::KMS::Key', { EnableKeyRotation: true });
   template.hasResourceProperties('AWS::Lambda::Function', {
-    Handler: 'handler.management_handler',
+    PackageType: 'Image',
     FunctionName: Match.absent(),
-    Environment: { Variables: Match.objectLike({ REDIRECT_URI: props.redirectUri }) },
+    Environment: { Variables: Match.objectLike({ REDIRECT_URI: props.redirectUri, SERVICE_ROLE: 'management' }) },
   });
   template.hasResourceProperties('AWS::Lambda::Function', {
-    Handler: 'handler.credentials_handler',
+    PackageType: 'Image',
     FunctionName: Match.absent(),
+    Environment: { Variables: Match.objectLike({ SERVICE_ROLE: 'credentials' }) },
   });
   template.hasResourceProperties('AWS::Lambda::Function', {
-    Handler: 'handler.events_handler',
-    Environment: { Variables: { EVENT_BUS_NAME: Match.anyValue() } },
+    PackageType: 'Image',
+    Environment: { Variables: { EVENT_BUS_NAME: Match.anyValue(), SERVICE_ROLE: 'events' } },
   });
   template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
     StartingPosition: 'TRIM_HORIZON',
@@ -65,6 +67,8 @@ test('two independent instances provision isolated resources without public APIs
     MetricName: 'ApproximateNumberOfMessagesVisible',
     Threshold: 1,
   });
+
+  expect(JSON.stringify(template.toJSON())).toContain('glowing-telegram/youtube-connections:test-tag');
 
   const policies = Object.values(template.findResources('AWS::IAM::Policy'));
   const grantsFor = (role: iam.Role) => {
