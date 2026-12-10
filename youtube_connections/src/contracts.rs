@@ -19,6 +19,7 @@ pub enum Fault {
     Conflict,
     ProviderUnavailable,
     ServiceUnavailable,
+    #[serde(rename = "OAUTH_CONFIGURATION_ERROR")]
     OAuthConfigurationError,
     CredentialTooLarge,
 }
@@ -26,7 +27,7 @@ pub enum Fault {
 pub type Result<T> = std::result::Result<T, Fault>;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Request<T> {
     pub tenant_id: String,
     #[serde(flatten)]
