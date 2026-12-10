@@ -179,6 +179,12 @@ FROM runtime AS video_ingestor
 COPY --from=rust_builder --chown=${USER}:${USER} /app/target/release/video_ingestor /app/video_ingestor
 ENTRYPOINT [ "/app/video_ingestor" ]
 
+# recording_ingestor (new isolated processing entrypoint)
+FROM runtime AS recording_ingestor
+
+COPY --from=rust_builder --chown=${USER}:${USER} /app/target/release/recording_ingestor /app/recording_ingestor
+ENTRYPOINT [ "/app/recording_ingestor" ]
+
 # youtube_lambda
 FROM runtime_base AS youtube_lambda
 COPY --from=rust_builder /app/target/release/youtube_lambda /bootstrap
