@@ -83,6 +83,12 @@ target "video_ingestor" {
   ]
 }
 
+target "recording_ingestor" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/recording-ingestor:${IMAGE_TAG}"
+  ]
+}
+
 target "youtube_lambda" {
   tags = [
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-lambda:${IMAGE_TAG}"
