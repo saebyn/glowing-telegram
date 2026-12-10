@@ -82,6 +82,9 @@ export class RecordingIngestion extends Construct {
     const container = new batch.EcsFargateContainerDefinition(this, 'Container', {
       cpu: 4,
       memory: cdk.Size.gibibytes(8),
+      // Source + temporary HLS outputs must fit concurrently. Most recordings
+      // exceed Fargate's 20-GiB default ephemeral storage allocation.
+      ephemeralStorageSize: cdk.Size.gibibytes(150),
       assignPublicIp: true,
       image: props.workerImage,
       jobRole: role,
