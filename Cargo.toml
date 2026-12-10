@@ -24,6 +24,7 @@ members = [
   "pipeline",
   "render_job_new",
   "render_job_status_handler",
+  "youtube_connections",
 ]
 
 [workspace.package]
