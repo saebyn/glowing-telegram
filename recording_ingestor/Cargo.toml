@@ -20,5 +20,8 @@ tracing-subscriber = { workspace = true }
 types = { workspace = true }
 tempfile = "3"
 
+[dev-dependencies]
+aws-smithy-runtime-api = "1.11.6"
+
 [lints]
 workspace = true

@@ -3395,6 +3395,7 @@ dependencies = [
  "anyhow",
  "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-runtime-api",
  "gt_ffmpeg",
  "serde_json",
  "tempfile",

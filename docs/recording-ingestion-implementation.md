@@ -1,11 +1,11 @@
-# Isolated recording-ingestion implementation (first runtime slice)
+# Isolated recording-ingestion implementation
 
 This work adds a **new worker** (\`recording_ingestor\`) and **new reusable
 construct** (\`RecordingIngestion\` in \`cdk/lib/recordingIngestion.ts\`).
 Neither is instantiated by the legacy application stack, and neither calls,
 rewrites, or replaces an existing Lambda or Batch job.
 
-This is the first operational slice of the
+This implements the media-preparation scope of the
 [recording-ingestion contract](recording-ingestion-contract.md).
 It is **not** a completed upload-to-publish workflow: the host must still
 provision its own upload bucket, start jobs, consume notifications, persist
@@ -53,15 +53,19 @@ execution. The worker independently compares \`HeadObject\` size and ETag
 against the request and issues a conditional \`GetObject\` to prevent reading
 an unexpectedly replaced source.
 
-Source keys must be under the configured \`sourcePrefix/\`. Artifact keys
+Source keys must be under the configured `sourcePrefix/`. Artifact keys
 are under:
 
-\`\`\`text
+```text
 {artifactsPrefix}/{tenantId}/{recordingId}/{jobId}/
-  hls/v1.3.0/*.ts
-  hls/v1.3.0/index.m3u8
   result.json
-\`\`\`
+  attempt-{opaque-id}/
+    hls/v1.3.0/*.ts
+    hls/v1.3.0/index.m3u8
+    audio/v1.0.0/audio.wav
+    peaks/v1.0.0/peaks.json
+    keyframes/v1.0.0/frame-*.png
+```
 
 Tenant, recording, and job ID components are restricted to ASCII letters,
 digits, hyphens, and underscores for safe output paths. The host should use
@@ -70,18 +74,35 @@ mutate the same source. IAM scope limits the worker to the configured
 source and artifact prefixes. The worker cannot write either DynamoDB or
 PostgreSQL.
 
-The worker invokes the existing \`gt_ffmpeg\` FFprobe full source-frame
-count and HLS encode, checks that HLS preserves the independently measured
-frame count, uploads all segments before the playlist, and uploads the
-versioned manifest **last**.
+Consumers use the manifest's explicit artifact keys, not paths derived from
+the source key. The worker publishes `result.json` **last**. It records:
 
-In this first iteration, the manifest contains:
-- source count, optional duration, and FFprobe metadata;
-- a frame-accurate standalone HLS playlist;
-- completed \`metadata: v1.1.0\` and \`transcode_hls: v1.3.0\` step versions.
+| Step | Version | Result |
+| --- | --- | --- |
+| `metadata` | `v1.1.0` | Exact decoded source video count, optional container duration, and FFprobe metadata |
+| `transcode_hls` | `v1.3.0` | Standalone VOD HLS with relative MPEG-TS segment URIs; count checked against the source; segments written before playlist |
+| `audio_upload` | `v1.0.0` | First audio stream, downmixed to mono, 16 kHz signed PCM16 WAV |
+| `peaks` | `v1.0.0` | JSON `{ "peaks": [...], "duration": seconds }`: one normalized linear peak `[0,1]` per second, including any partial final second; `duration` is measured from PCM samples |
+| `silence` | `v1.0.0` | Manifest intervals `[{ "startSeconds": 0, "endSeconds": 1.5 }]` relative to recording start; at or below -60 dBFS for at least 0.5 s on the extracted audio timeline |
+| `keyframes` | `v1.0.0` | PNGs scaled to 200 pixels wide; manifest entries `[{ "frame": 0, "key": "…" }]` use zero-based decoded ordinals of the same video track used by HLS, not timestamps or assumed FPS |
 
-The optional audio extraction, waveform, keyframes, and silence fields are
-absent/empty. Separate audio and transcription capability is follow-up work.
+If there is no audio stream, `audioKey` and `waveformKey` are null,
+`silenceIntervals` is empty, and the three audio-dependent versions are
+absent. A present audio stream that fails to decode fails the attempt. An
+audio stream with no detected silence still records the completed silence
+version with an empty array. Transcription is separate follow-up work.
+
+### Scratch capacity
+
+The source is streamed to a single local file, not buffered in memory.
+The current construct provides 150 GiB of Fargate ephemeral storage. Budget
+for the source, the entire 480p HLS, PNGs, the WAV (about 110 MiB per hour),
+and the container image and filesystem overhead concurrently. A 100 GiB input
+fits only when all outputs and overhead fit in the remaining **less than 50
+GiB**. Preview size depends on duration and content; dense GOPs increase PNG
+count. There is no unconditional 100 GiB input guarantee or spill to S3.
+A full disk fails preparation without committing a manifest. WAV and each
+other artifact must also fit S3's single-PUT limit.
 
 ## Completion and failure
 
@@ -98,6 +119,16 @@ reconciled by the host from execution state and the immutable manifest
 rather than silently assuming success. The current failure notification
 uses a generic \`PROCESSING_FAILED\` status; the source-expiry and
 retryability error taxonomy will be expanded with orchestration.
+
+Each worker run writes its own artifact subprefix with create-only S3 PUTs.
+The final `result.json` key is also create-only: competing or retried runs
+cannot overwrite the original manifest or the artifacts it references.
+If a retry encounters an already committed manifest, the worker fails
+closed because it has no artifact read permission. The host may read that
+manifest, verify its exact request and artifacts, and reconcile the job as
+prepared even if the worker lost its original success acknowledgment.
+Interrupted and losing runs can leave unreferenced objects. Host cleanup
+must retain the attempt referenced by every live manifest.
 
 The source may disappear because of a host-defined short S3 lifecycle.
 This worker does not archive it, copy it into a permanent source bucket,
