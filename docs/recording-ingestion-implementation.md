@@ -124,3 +124,17 @@ explicit authorization.
 
 Legacy GT resources, event triggers, step definitions, metadata storage,
 and user-facing flows are unchanged.
+
+## Packaging the CDK construct for other hosts
+
+From `cdk/` at a reviewed revision, run `npm ci` and then
+`npm run pack:recording-ingestion -- --pack-destination /absolute/existing/artifact-dir`.
+The tarball is `saebyn-recording-ingestion-cdk-0.1.0.tgz`. It contains compiled
+JavaScript, declarations, source and license for the existing
+`lib/recordingIngestion.ts`; it does not package the GT app or the worker image.
+Install the tarball as `@saebyn/recording-ingestion-cdk` in the host's CDK app.
+The package uses the host's `aws-cdk-lib` and `constructs` through peer dependencies.
+
+Record the source revision and tarball checksum when distributing a release.
+Packaging is a local operation; distributing the tarball and building/publishing
+the compatible `recording_ingestor` container image are separate release steps.
