@@ -207,3 +207,8 @@ ENTRYPOINT ["/bootstrap"]
 FROM runtime_base AS ingestion_management_lambda
 COPY --from=rust_builder /app/target/release/ingestion_management_lambda /bootstrap
 ENTRYPOINT ["/bootstrap"]
+
+# youtube_connections
+FROM runtime_base AS youtube_connections
+COPY --from=rust_builder /app/target/release/youtube_connections /bootstrap
+ENTRYPOINT ["/bootstrap"]

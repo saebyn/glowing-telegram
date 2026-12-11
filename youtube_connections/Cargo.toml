@@ -1,0 +1,36 @@
+[package]
+name = "youtube_connections"
+version = "0.1.0"
+edition = "2024"
+description = "Tenant-scoped YouTube OAuth connection service"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+aws-config = { workspace = true }
+aws-sdk-dynamodb = { workspace = true }
+aws-sdk-eventbridge = "1"
+aws-sdk-kms = "1"
+aws-sdk-secretsmanager = { workspace = true }
+base64 = "0.22"
+chrono = { workspace = true }
+lambda_runtime = { workspace = true }
+rand = "0.8"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_dynamo = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+subtle = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
+
+[lints]
+workspace = true

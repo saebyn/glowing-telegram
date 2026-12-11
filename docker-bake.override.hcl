@@ -118,3 +118,9 @@ target "ingestion_management_lambda" {
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/ingestion-management-lambda:${IMAGE_TAG}"
   ]
 }
+
+target "youtube_connections" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-connections:${IMAGE_TAG}"
+  ]
+}
