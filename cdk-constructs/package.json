@@ -1,0 +1,45 @@
+{
+  "name": "@saebyn/glowing-telegram-cdk-constructs",
+  "version": "0.0.0",
+  "description": "Reusable AWS CDK v2 constructs from Glowing Telegram",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/saebyn/glowing-telegram.git",
+    "directory": "cdk-constructs"
+  },
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "node --test"
+  },
+  "peerDependencies": {
+    "aws-cdk-lib": "^2.271.0",
+    "constructs": "^10.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "aws-cdk-lib": "2.271.0",
+    "constructs": "10.8.1",
+    "typescript": "~5.6.3"
+  }
+}

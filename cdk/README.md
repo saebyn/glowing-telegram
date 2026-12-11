@@ -4,6 +4,9 @@ This is a blank project for CDK development with TypeScript.
 
 The `cdk.json` file tells the CDK Toolkit how to execute your app.
 
+For constructs intended to work in multiple host applications, see the
+[reusable constructs package and extraction rules](../cdk-constructs/README.md).
+
 ## Useful commands
 
 * `npm run build`   compile typescript to js
