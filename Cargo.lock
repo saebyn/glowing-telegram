@@ -3501,6 +3501,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "render_job_direct"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-sdk-s3",
+ "figment",
+ "gt_ffmpeg",
+ "gt_postgres",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
+ "types",
+ "uuid",
+]
+
+[[package]]
 name = "render_job_new"
 version = "0.1.0"
 dependencies = [

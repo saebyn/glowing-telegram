@@ -23,6 +23,7 @@ members = [
   "gt_postgres",
   "pipeline",
   "render_job_new",
+  "render_job_direct",
   "render_job_status_handler",
 ]
 

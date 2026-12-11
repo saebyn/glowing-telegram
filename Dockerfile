@@ -148,6 +148,12 @@ FROM runtime AS render_job_new
 COPY --from=rust_builder --chown=${USER}:${USER} /app/target/release/render_job_new /app/render_job_new
 ENTRYPOINT [ "/app/render_job_new" ]
 
+# render_job_direct (opt-in: built separately from archive rendering)
+FROM runtime AS render_job_direct
+USER ${USER}:${USER}
+COPY --from=rust_builder --chown=${USER}:${USER} /app/target/release/render_job_direct /app/render_job_direct
+ENTRYPOINT [ "/app/render_job_direct" ]
+
 # pipeline
 FROM runtime_base AS pipeline
 COPY --from=rust_builder /app/target/release/pipeline /bootstrap

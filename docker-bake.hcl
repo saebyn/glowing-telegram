@@ -119,6 +119,12 @@ target "render_job_new" {
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-job-new:latest"]
 }
 
+target "render_job_direct" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "render_job_direct"
+}
+
 target "pipeline" {
   dockerfile = "Dockerfile"
   context = "."
