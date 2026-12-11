@@ -52,6 +52,13 @@ export default class NewPipelineConstruct extends Construct {
       'RenderJobRepository',
       'glowing-telegram/render-job-new',
     );
+    const startRepository = ecr.Repository.fromRepositoryName(
+      this, 'RenderStartRepository', 'glowing-telegram/render-pipeline-start',
+    );
+    const reporterRepository = ecr.Repository.fromRepositoryName(
+      this, 'RenderReporterRepository', 'glowing-telegram/render-pipeline-reporter',
+    );
+    const tagOrDigest = props.tagOrDigest ?? 'latest';
     const pipeline = new RenderPipeline(this, 'RenderPipeline', {
       jobQueue: props.cpuJobQueue,
       inputBucket: props.inputBucket,
@@ -60,8 +67,10 @@ export default class NewPipelineConstruct extends Construct {
       assignPublicIp: true,
       image: ecs.ContainerImage.fromEcrRepository(
         renderRepository,
-        props.tagOrDigest ?? 'latest',
+        tagOrDigest,
       ),
+      startImage: lambda.DockerImageCode.fromEcr(startRepository, { tagOrDigest }),
+      reporterImage: lambda.DockerImageCode.fromEcr(reporterRepository, { tagOrDigest }),
     });
     this.jobDefinition = pipeline.jobDefinition;
     this.failureQueue = pipeline.failureQueue;

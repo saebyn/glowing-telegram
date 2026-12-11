@@ -47,18 +47,21 @@ function synthesizePipeline(): Template {
 
 test('keeps the database in the wrapper and delegates execution to the starter', () => {
   const template = synthesizePipeline();
-  const starterId = template.getResourceId('AWS::Lambda::Function', { Properties: { Handler: 'index.start' } });
+  const starterEnvironment = { Variables: { JOB_QUEUE: Match.anyValue(), JOB_DEFINITION: Match.anyValue() } };
+  const starterId = template.getResourceId('AWS::Lambda::Function', { Properties: { Environment: starterEnvironment } });
   const entryId = template.getResourceId('AWS::Lambda::Function', {
     Properties: { Environment: { Variables: { RENDER_START_FUNCTION: { Ref: starterId } } } },
   });
   template.hasResourceProperties('AWS::Lambda::Function', {
-    Handler: 'index.start',
-    Environment: { Variables: { DATABASE_SECRET_ARN: Match.absent() } },
+    PackageType: 'Image',
+    Environment: { Variables: { ...starterEnvironment.Variables, DATABASE_SECRET_ARN: Match.absent() } },
     VpcConfig: Match.absent(),
   });
   template.hasResourceProperties('AWS::Lambda::Function', {
-    Handler: 'index.report',
-    Environment: { Variables: { DATABASE_SECRET_ARN: Match.absent() } },
+    PackageType: 'Image',
+    Environment: { Variables: {
+      EVENT_BUS: Match.anyValue(), JOB_DEFINITION: Match.absent(), DATABASE_SECRET_ARN: Match.absent(),
+    } },
   });
   template.hasResourceProperties('AWS::Batch::JobDefinition', {
     ContainerProperties: {

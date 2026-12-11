@@ -57,10 +57,12 @@ CDK's default retention period and is retained on stack deletion.
 dedicated EventBridge bus. It owns the starter and status Lambdas, a private
 manifest bucket with 14-day expiry, the job definition, and a failure queue
 with a CloudWatch alarm. It has no database dependency. Supply a Fargate job
-queue, a compatible renderer image, input and output buckets, and an output
-prefix (for example `renders/`). The worker subnets must be able to reach S3
-and the Lambda Invoke API. Enable `assignPublicIp` only when your network
-requires it.
+queue, a compatible Batch worker image (`image`), Lambda container images
+(`startImage` and `reporterImage`), input and output buckets, and an output
+prefix (for example `renders/`). The npm package does not contain or build the
+images. Glowing Telegram builds the two Rust Lambda binaries in `render_pipeline/`
+using its normal Docker build. The worker subnets must be able to reach S3 and
+the Lambda Invoke API. Enable `assignPublicIp` only when your network requires it.
 
 Invoke `pipeline.start` synchronously with `{ renderId, cutList }`. The cut
 list uses the version `1.0.0` render format with `inputMedia` and `outputTrack`.

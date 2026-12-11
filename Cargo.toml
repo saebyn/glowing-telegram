@@ -24,6 +24,7 @@ members = [
   "pipeline",
   "render_job_new",
   "render_job_status_handler",
+  "render_pipeline",
 ]
 
 [workspace.package]

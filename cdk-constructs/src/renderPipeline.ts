@@ -11,13 +11,14 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
-import { join } from 'node:path';
 
 export const RENDER_EVENT_TYPES = ['RenderSubmitted', 'RenderProgress', 'RenderCompleted', 'RenderFailed'] as const;
 
 export interface RenderPipelineProps {
   readonly jobQueue: batch.IJobQueue;
   readonly image: ecs.ContainerImage;
+  readonly startImage: lambda.DockerImageCode;
+  readonly reporterImage: lambda.DockerImageCode;
   readonly inputBucket: s3.IBucket;
   readonly outputBucket: s3.IBucket;
   /** Prefix for attempt-specific output keys; must be non-empty and end with `/`. */
@@ -59,20 +60,15 @@ export class RenderPipeline extends Construct {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
-    const common = {
-      runtime: lambda.Runtime.NODEJS_22_X,
-      code: lambda.Code.fromAsset(join(__dirname, 'renderRuntime')),
-      timeout: Duration.seconds(20),
-    };
     const environment = {
       EVENT_BUS: this.eventBus.eventBusName,
       EVENT_SOURCE: this.eventSource,
       STAGING_BUCKET: staging.bucketName,
       OUTPUT_PREFIX: props.outputPrefix,
     };
-    const reporter = new lambda.Function(this, 'ReportStatus', {
-      ...common,
-      handler: 'index.report',
+    const reporter = new lambda.DockerImageFunction(this, 'ReportStatus', {
+      code: props.reporterImage,
+      timeout: Duration.seconds(20),
       environment,
       onFailure: new destinations.SqsDestination(this.failureQueue),
     });
@@ -119,9 +115,9 @@ export class RenderPipeline extends Construct {
       targets: [new targets.LambdaFunction(reporter, { deadLetterQueue: this.failureQueue })],
     });
 
-    this.start = new lambda.Function(this, 'StartRender', {
-      ...common,
-      handler: 'index.start',
+    this.start = new lambda.DockerImageFunction(this, 'StartRender', {
+      code: props.startImage,
+      timeout: Duration.seconds(20),
       environment: {
         ...environment,
         JOB_QUEUE: props.jobQueue.jobQueueArn,

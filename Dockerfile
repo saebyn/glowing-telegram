@@ -158,6 +158,16 @@ FROM runtime_base AS render_job_status_handler
 COPY --from=rust_builder /app/target/release/render_job_status_handler /bootstrap
 ENTRYPOINT ["/bootstrap"]
 
+# render_pipeline_start
+FROM runtime_base AS render_pipeline_start
+COPY --from=rust_builder /app/target/release/render_pipeline_start /bootstrap
+ENTRYPOINT ["/bootstrap"]
+
+# render_pipeline_reporter
+FROM runtime_base AS render_pipeline_reporter
+COPY --from=rust_builder /app/target/release/render_pipeline_reporter /bootstrap
+ENTRYPOINT ["/bootstrap"]
+
 # summarize_transcription
 FROM runtime_base AS summarize_transcription
 COPY --from=rust_builder /app/target/release/summarize_transcription /bootstrap

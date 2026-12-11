@@ -7,6 +7,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { JobQueue } from 'aws-cdk-lib/aws-batch';
 import { Repository } from 'aws-cdk-lib/aws-ecr';
 import { ContainerImage } from 'aws-cdk-lib/aws-ecs';
+import { DockerImageCode } from 'aws-cdk-lib/aws-lambda';
 import { RetentionDays } from 'aws-cdk-lib/aws-logs';
 import { Bucket } from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
@@ -69,6 +70,12 @@ const pipeline = new RenderPipeline(renderStack, 'Render', {
     service: 'batch', resource: 'job-queue', resourceName: 'render',
   })),
   image: ContainerImage.fromRegistry('example/renderer:v1'),
+  startImage: DockerImageCode.fromEcr(Repository.fromRepositoryName(renderStack, 'StartImage', 'example/start'), {
+    tagOrDigest: 'v1',
+  }),
+  reporterImage: DockerImageCode.fromEcr(Repository.fromRepositoryName(renderStack, 'ReporterImage', 'example/reporter'), {
+    tagOrDigest: 'v1',
+  }),
   inputBucket: new Bucket(renderStack, 'Input'),
   outputBucket: new Bucket(renderStack, 'Output'),
   outputPrefix: 'renders/',
@@ -115,10 +122,14 @@ renderTemplate.hasResourceProperties('AWS::Events::Rule', {
   Targets: Match.arrayWith([Match.objectLike({ DeadLetterConfig: { Arn: Match.anyValue() } })]),
 });
 renderTemplate.hasResourceProperties('AWS::Lambda::Function', {
-  Handler: 'index.start',
+  PackageType: 'Image',
+  Code: { ImageUri: imageUri('/example/start:v1') },
   Environment: { Variables: Match.objectLike({ EVENT_SOURCE: pipeline.eventSource, OUTPUT_PREFIX: 'renders/' }) },
 });
-renderTemplate.hasResourceProperties('AWS::Lambda::Function', { Handler: 'index.report' });
+renderTemplate.hasResourceProperties('AWS::Lambda::Function', {
+  PackageType: 'Image',
+  Code: { ImageUri: imageUri('/example/reporter:v1') },
+});
 assert.doesNotMatch(JSON.stringify(renderTemplate.toJSON()), /DATABASE_|secretsmanager:GetSecretValue|rds-db:connect/);
 app.synth();
 
