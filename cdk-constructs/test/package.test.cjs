@@ -43,5 +43,6 @@ test('the packed package can be type-checked and loaded by a standalone CDK app'
   runNode(['consumer.js'], consumerDir);
 
   const template = JSON.parse(readFileSync(join(consumerDir, 'cdk.out', 'ConsumerStack.template.json'), 'utf8'));
-  assert.equal(template.Resources.SmokeTestBucket.Type, 'AWS::S3::Bucket');
+  const lambdas = Object.values(template.Resources).filter(({ Type }) => Type === 'AWS::Lambda::Function');
+  assert.ok(lambdas.length > 0, 'The standalone app synthesized a Lambda');
 });

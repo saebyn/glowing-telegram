@@ -8,6 +8,49 @@ depend on this package; this package must never depend on the app.
 The package is intended for public distribution on npm. Constructs are added
 incrementally.
 
+## ServiceLambda
+
+`ServiceLambda` runs an ECR image with JSON logging, a dedicated CloudWatch log
+group, and active X-Ray tracing. Pass the ECR repository name as a string.
+Supply an image tag or digest explicitly, or set a default in CDK context;
+the construct does not assume `latest`.
+
+```ts
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
+
+new ServiceLambda(stack, 'Worker', {
+  repository: 'worker',
+  tagOrDigest: 'v1',
+});
+```
+
+To configure defaults once, add the following to `cdk.json`, or set the exported
+`SERVICE_LAMBDA_CONTEXT` key on a parent scope before creating its children:
+
+```json
+{
+  "context": {
+    "@saebyn/glowing-telegram-cdk-constructs:serviceLambda": {
+      "repositoryPrefix": "example",
+      "tagOrDigest": "v1",
+      "logGroupPrefix": "/example/lambda",
+      "logRetentionDays": 7,
+      "logGroupRemovalPolicy": "retain",
+      "environment": { "LOG_LEVEL": "info" }
+    }
+  }
+}
+```
+
+All context fields are optional. Omit trailing slashes in prefixes. The
+repository prefix is prepended to the supplied name. When a log prefix is set,
+the full log group name defaults to `<prefix>/<supplied-repository-name>-<construct-id>`
+and must be unique in the account and region. Explicit settings take
+precedence; environment variables merge by key, with `lambdaOptions.environment`
+winning. Keep secrets out of context. Without a log prefix or an explicit name,
+CloudFormation generates the log group name. Unless overridden, the group uses
+CDK's default retention period and is retained on stack deletion.
+
 ## What belongs here
 
 - **Reusable infrastructure behavior:** a construct should own a meaningful
@@ -32,9 +75,10 @@ don't name specific external host applications.
 
 1. **Make dependencies explicit.** Accept CDK interfaces for host-owned
    resources (e.g. `IBucket`, `IVpc`, `ISecret`) and props for image references
-   and deployment settings. Don't infer them from environment variables, naming
-   conventions, or checkout paths. Synthesis must not require AWS lookups, a
-   repository checkout, or a workload build.
+   and deployment settings. A construct may use a documented, namespaced CDK
+   context key for optional defaults. Don't infer settings from environment
+   variables, naming conventions, or checkout paths. Synthesis must not require
+   AWS lookups, a repository checkout, or a workload build.
 2. **Keep the public interface small.** Export constructs and their props from
    `src/index.ts`. Expose the resource handles callers actually need for
    composition. Prefer stable CDK v2 modules and keep CDK and `constructs` as
