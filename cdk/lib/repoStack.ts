@@ -36,6 +36,8 @@ export default class RepoStack extends cdk.Stack {
         'render-job-new',
         'pipeline',
         'render-job-status-handler',
+        'render-pipeline-start',
+        'render-pipeline-reporter',
         'upload-video',
         'chat-processor-lambda',
         'embedding-service',

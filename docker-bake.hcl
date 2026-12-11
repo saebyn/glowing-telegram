@@ -14,6 +14,8 @@ group "all" {
     "render_job_new",
     "pipeline",
     "render_job_status_handler",
+    "render_pipeline_start",
+    "render_pipeline_reporter",
     "summarize_transcription",
     "twitch_lambda",
     "upload_video",
@@ -35,6 +37,8 @@ group "batch1" {
     "ingestion_management_lambda",
     "pipeline",
     "render_job_status_handler",
+    "render_pipeline_start",
+    "render_pipeline_reporter",
     "summarize_transcription",
     "twitch_lambda",
     "upload_video",
@@ -131,6 +135,20 @@ target "render_job_status_handler" {
   context = "."
   target = "render_job_status_handler"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-job-status-handler:latest"]
+}
+
+target "render_pipeline_start" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "render_pipeline_start"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-pipeline-start:latest"]
+}
+
+target "render_pipeline_reporter" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "render_pipeline_reporter"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-pipeline-reporter:latest"]
 }
 
 target "summarize_transcription" {

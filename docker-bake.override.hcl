@@ -59,6 +59,18 @@ target "render_job_status_handler" {
   ]
 }
 
+target "render_pipeline_start" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-pipeline-start:${IMAGE_TAG}"
+  ]
+}
+
+target "render_pipeline_reporter" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-pipeline-reporter:${IMAGE_TAG}"
+  ]
+}
+
 target "summarize_transcription" {
   tags = [
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/summarize-transcription-lambda:${IMAGE_TAG}"
