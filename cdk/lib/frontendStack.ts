@@ -9,7 +9,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3n from 'aws-cdk-lib/aws-s3-notifications';
 import * as path from 'node:path';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/serviceLambda';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 
 interface FrontendStackProps extends cdk.StackProps {
   // Frontend version used as fallback if config file is not available

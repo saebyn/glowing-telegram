@@ -1,7 +1,8 @@
 import * as cdk from 'aws-cdk-lib';
 import { Template, Match } from 'aws-cdk-lib/assertions';
 import RenderJobSubmissionLambda from '../lib/renderJobSubmissionLambda';
-import ServiceLambdaConstruct, { LOG_GROUP_PREFIX, LOG_RETENTION } from '../lib/util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../lib/util/deploymentDefaults';
 import TaskMonitoringConstruct from '../lib/taskMonitoring';
 import * as batch from 'aws-cdk-lib/aws-batch';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
@@ -17,28 +18,30 @@ test('Log group constants are correctly defined', () => {
   expect(LOG_RETENTION).toBe(logs.RetentionDays.ONE_WEEK);
 });
 
-// Test for ServiceLambdaConstruct log group configuration
-test('ServiceLambdaConstruct creates log group with correct naming convention', () => {
-  const app = new cdk.App();
+test('ServiceLambda uses the app defaults for repositories, logs, and environment', () => {
+  const app = new cdk.App({ context: require('../cdk.json').context });
   const stack = new cdk.Stack(app, 'TestServiceLambdaStack');
 
-  const serviceLambda = new ServiceLambdaConstruct(stack, 'TestServiceLambda', {
-    name: 'test-service',
+  new ServiceLambda(stack, 'TestServiceLambda', {
+    repository: 'test-service',
     lambdaOptions: {
       description: 'Test service lambda',
       timeout: cdk.Duration.seconds(30),
     },
   });
 
-  // Verify the log group was created
-  expect(serviceLambda.logGroup).toBeDefined();
-
   const template = Template.fromStack(stack);
 
-  // Verify that a log group is created with the correct naming pattern
-  template.hasResourceProperties('AWS::Logs::LogGroup', {
-    LogGroupName: '/glowing-telegram/lambda/test-service-TestServiceLambda',
-    RetentionInDays: 7,
+  template.hasResource('AWS::Logs::LogGroup', {
+    DeletionPolicy: 'Delete',
+    Properties: {
+      LogGroupName: '/glowing-telegram/lambda/test-service-TestServiceLambda',
+      RetentionInDays: 7,
+    },
+  });
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    Code: { ImageUri: { 'Fn::Join': ['', Match.arrayWith(['/glowing-telegram/test-service:latest'])] } },
+    Environment: { Variables: { RUST_LOG: 'info' } },
   });
 });
 

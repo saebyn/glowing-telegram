@@ -8,7 +8,9 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import NewPipelineConstruct from '../lib/newPipeline';
 
 function synthesizePipeline(): Template {
-  const stack = new cdk.Stack(new cdk.App(), 'NewPipelineTest');
+  const tagOrDigest = 'test-tag';
+  const app = new cdk.App({ context: require('../cdk.json').context });
+  const stack = new cdk.Stack(app, 'NewPipelineTest');
   const vpc = new ec2.Vpc(stack, 'Vpc', {
     natGateways: 0,
     maxAzs: 2,
@@ -40,7 +42,7 @@ function synthesizePipeline(): Template {
     database,
     databaseSecret: secret,
     environmentName: 'test',
-    tagOrDigest: 'test-tag',
+    tagOrDigest,
   });
   return Template.fromStack(stack);
 }
@@ -52,6 +54,8 @@ test('keeps the database in the wrapper and delegates execution to the starter',
   const entryId = template.getResourceId('AWS::Lambda::Function', {
     Properties: { Environment: { Variables: { RENDER_START_FUNCTION: { Ref: starterId } } } },
   });
+  expect(JSON.stringify(template.toJSON().Resources[entryId].Properties.Code))
+    .toContain('/glowing-telegram/pipeline:test-tag');
   template.hasResourceProperties('AWS::Lambda::Function', {
     PackageType: 'Image',
     Environment: { Variables: { ...starterEnvironment.Variables, DATABASE_SECRET_ARN: Match.absent() } },

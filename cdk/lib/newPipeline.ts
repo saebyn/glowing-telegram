@@ -13,8 +13,7 @@ import * as rds from 'aws-cdk-lib/aws-rds';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
-import { RenderPipeline, RENDER_EVENT_TYPES } from '@saebyn/glowing-telegram-cdk-constructs';
-import ServiceLambdaConstruct from './util/serviceLambda';
+import { RenderPipeline, RENDER_EVENT_TYPES, ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 
 export interface NewPipelineConstructProps {
   vpc: ec2.IVpc;
@@ -82,9 +81,9 @@ export default class NewPipelineConstruct extends Construct {
       DATABASE_SECRET_ARN: props.databaseSecret.secretArn,
     };
 
-    const pipelineService = new ServiceLambdaConstruct(this, 'PipelineService', {
-      name: 'pipeline',
-      tagOrDigest: props.tagOrDigest,
+    const pipelineService = new ServiceLambda(this, 'PipelineService', {
+      repository: 'pipeline',
+      tagOrDigest: props.tagOrDigest || undefined,
       lambdaOptions: {
         functionName: `streamosaic-pipeline-${props.environmentName}`,
         description: 'Loads render inputs and records submission in Postgres',
@@ -106,9 +105,9 @@ export default class NewPipelineConstruct extends Construct {
       onFailure: new destinations.SqsDestination(this.failureQueue),
       retryAttempts: 2,
     });
-    const statusService = new ServiceLambdaConstruct(this, 'StatusService', {
-      name: 'render-job-status-handler',
-      tagOrDigest: props.tagOrDigest,
+    const statusService = new ServiceLambda(this, 'StatusService', {
+      repository: 'render-job-status-handler',
+      tagOrDigest: props.tagOrDigest || undefined,
       lambdaOptions: {
         functionName: `streamosaic-render-status-${props.environmentName}`,
         description: 'Applies render lifecycle events to Postgres',

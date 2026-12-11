@@ -10,6 +10,11 @@ Build that package (`cd ../cdk-constructs && npm ci && npm run build`) before
 running `npm ci` in this directory. Reinstall here after rebuilding the
 library to pick up local changes.
 
+[`cdk.json`](cdk.json) defines the static `ServiceLambda` defaults, including
+the application's ECR namespace and CloudWatch log settings. The deployment's
+`IMAGE_VERSION` is passed explicitly through `tagOrDigest` and overrides the
+default image tag when set.
+
 ## Useful commands
 
 * `npm run build`   compile typescript to js

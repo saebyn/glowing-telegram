@@ -15,7 +15,8 @@ import type { ITable } from 'aws-cdk-lib/aws-dynamodb';
 import type * as sqs from 'aws-cdk-lib/aws-sqs';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import ServiceLambdaConstruct, { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 import RenderJobSubmissionLambda from './renderJobSubmissionLambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 
@@ -113,7 +114,7 @@ export default class APIConstruct extends Construct {
 
     this.httpApi = httpApi;
 
-    const youtubeService = new ServiceLambdaConstruct(this, 'YoutubeLambda', {
+    const youtubeService = new ServiceLambda(this, 'YoutubeLambda', {
       lambdaOptions: {
         description: 'Youtube OAuth Lambda for Glowing-Telegram',
         timeout: cdk.Duration.seconds(30),
@@ -122,8 +123,8 @@ export default class APIConstruct extends Construct {
           YOUTUBE_SECRET_ARN: props.youtubeAppSecret.secretArn,
         },
       },
-      name: 'youtube-lambda',
-      tagOrDigest: props.tagOrDigest,
+      repository: 'youtube-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
     });
 
     props.youtubeAppSecret.grantRead(youtubeService.lambda);
@@ -167,7 +168,7 @@ export default class APIConstruct extends Construct {
       },
     });
 
-    const twitchService = new ServiceLambdaConstruct(this, 'TwitchLambda', {
+    const twitchService = new ServiceLambda(this, 'TwitchLambda', {
       lambdaOptions: {
         description: 'Twitch OAuth Lambda for Glowing-Telegram',
         timeout: cdk.Duration.seconds(30),
@@ -180,8 +181,8 @@ export default class APIConstruct extends Construct {
           EVENTSUB_WEBHOOK_URL: `${httpApi.url}eventsub/webhook`,
         },
       },
-      name: 'twitch-lambda',
-      tagOrDigest: props.tagOrDigest,
+      repository: 'twitch-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
     });
 
     twitchAppSecret.grantRead(twitchService.lambda);
@@ -212,12 +213,12 @@ export default class APIConstruct extends Construct {
     props.chatQueue.grantSendMessages(twitchService.lambda);
 
     // create a lambda and an event rule to run it every hour to refresh the twitch tokens for all users
-    const tokenRefreshLambda = new ServiceLambdaConstruct(
+    const tokenRefreshLambda = new ServiceLambda(
       this,
       'TokenRefreshLambda',
       {
-        name: 'twitch-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'twitch-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
         lambdaOptions: {
           description: 'Twitch Token Refresh Lambda for Glowing-Telegram',
           timeout: cdk.Duration.minutes(5),
@@ -265,7 +266,7 @@ export default class APIConstruct extends Construct {
     }).addTarget(new eventTargets.LambdaFunction(tokenRefreshLambda.lambda));
 
     // configure crud lambda
-    const crudService = new ServiceLambdaConstruct(this, 'CrudLambda', {
+    const crudService = new ServiceLambda(this, 'CrudLambda', {
       lambdaOptions: {
         description: 'CRUD operations for the Glowing-Telegram API',
         timeout: cdk.Duration.seconds(30),
@@ -281,8 +282,8 @@ export default class APIConstruct extends Construct {
           STREAM_WIDGETS_TABLE: props.streamWidgetsTable.tableName,
         },
       },
-      name: 'crud-lambda',
-      tagOrDigest: props.tagOrDigest,
+      repository: 'crud-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
     });
 
     crudService.lambda.addToRolePolicy(
@@ -323,7 +324,7 @@ export default class APIConstruct extends Construct {
     );
 
     // configure ai chat lambda
-    const aiChatService = new ServiceLambdaConstruct(this, 'AiChatLambda', {
+    const aiChatService = new ServiceLambda(this, 'AiChatLambda', {
       lambdaOptions: {
         description: 'AI Chat Lambda for Glowing-Telegram',
         timeout: cdk.Duration.minutes(3),
@@ -332,8 +333,8 @@ export default class APIConstruct extends Construct {
           OPENAI_MODEL: 'gpt-6-luna',
         },
       },
-      name: 'ai-chat-lambda',
-      tagOrDigest: props.tagOrDigest,
+      repository: 'ai-chat-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
     });
 
     props.openaiSecret.grantRead(aiChatService.lambda);
@@ -355,7 +356,7 @@ export default class APIConstruct extends Construct {
     const storageCostConfigJson = fs.readFileSync(storageCostConfigPath, 'utf8');
 
     // Configure ingestion management lambda
-    const ingestionManagementService = new ServiceLambdaConstruct(
+    const ingestionManagementService = new ServiceLambda(
       this,
       'IngestionManagementLambda',
       {
@@ -368,8 +369,8 @@ export default class APIConstruct extends Construct {
             STORAGE_COST_CONFIG_JSON: storageCostConfigJson,
           },
         },
-        name: 'ingestion-management-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'ingestion-management-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
       },
     );
 

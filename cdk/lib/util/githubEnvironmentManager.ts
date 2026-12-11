@@ -4,7 +4,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from './serviceLambda';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './deploymentDefaults';
 
 export interface GitHubEnvironmentManagerProps {
   /**

@@ -10,7 +10,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as events from 'aws-cdk-lib/aws-events';
 import type TaskMonitoringConstruct from '../taskMonitoring';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/serviceLambda';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface RenderJobConstructProps {
   inputBucket: s3.IBucket;

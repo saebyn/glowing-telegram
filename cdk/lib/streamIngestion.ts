@@ -13,7 +13,8 @@ import * as stepfunctions from 'aws-cdk-lib/aws-stepfunctions';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import type * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
-import ServiceLambdaConstruct, { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 import type TaskMonitoringConstruct from './taskMonitoring';
 
 interface StreamIngestionConstructProps {
@@ -46,12 +47,12 @@ export default class StreamIngestionConstruct extends Construct {
   ) {
     super(scope, id);
 
-    const summarizeTranscription = new ServiceLambdaConstruct(
+    const summarizeTranscription = new ServiceLambda(
       this,
       'SummarizeTranscription',
       {
-        name: 'summarize-transcription-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'summarize-transcription-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
         lambdaOptions: {
           timeout: cdk.Duration.minutes(15),
           environment: {

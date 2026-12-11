@@ -18,7 +18,8 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import type * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import type TaskMonitoringConstruct from './taskMonitoring';
-import ServiceLambdaConstruct, { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 
 // Constants for upload status, should match the `UploadStatus` type in .../types/src/types.ts
 const UPLOAD_READY_TO_UPLOAD = 'ready_to_upload';
@@ -371,7 +372,7 @@ export default class YoutubeUploader extends Construct {
       },
     );
 
-    this.apiLambda = new ServiceLambdaConstruct(this, 'YoutubeUploaderApiLambda', {
+    this.apiLambda = new ServiceLambda(this, 'YoutubeUploaderApiLambda', {
       lambdaOptions: {
         timeout: cdk.Duration.seconds(30),
         environment: {
@@ -412,8 +413,8 @@ export default class YoutubeUploader extends Construct {
           }),
         ],
       },
-      name: 'youtube-uploader-lambda',
-      tagOrDigest: props.tagOrDigest,
+      repository: 'youtube-uploader-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
     }).lambda;
 
     new events.Rule(this, 'UploadCompleteEventRule', {

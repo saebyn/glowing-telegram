@@ -5,7 +5,7 @@ import * as lambdaPython from '@aws-cdk/aws-lambda-python-alpha';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type * as batch from 'aws-cdk-lib/aws-batch';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/serviceLambda';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 
 interface RenderJobSubmissionLambdaProps {
   renderJobQueue: batch.IJobQueue;
