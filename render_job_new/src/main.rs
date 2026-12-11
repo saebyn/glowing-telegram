@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use aws_config::BehaviorVersion;
+use aws_sdk_lambda::{primitives::Blob, types::InvocationType};
 use aws_sdk_s3::primitives::ByteStream;
 use figment::{Figment, providers::Env};
 use gt_ffmpeg::edit::build_ffmpeg_command;
@@ -15,7 +16,6 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio_postgres::Client as PgClient;
 use types::{
     AudioChannelKeyframe, AudioChannelMixing, CutList, CutListVersion,
     InputMedia, MediaSection, OutputTrack, OverlayTrack, OverlayTrackType,
@@ -31,103 +31,127 @@ const RESOLUTION: (u32, u32) = (2560, 1440);
 struct Config {
     input_bucket: String,
     output_bucket: String,
-    media_domain: String,
-    #[serde(flatten)]
-    database: gt_postgres::PostgresConfig,
+    staging_bucket: String,
+    reporter_function: String,
 }
 
-#[derive(Debug)]
-struct RenderJob {
-    id: String,
-    batch_job_id: String,
-    episode_id: String,
-    tenant_id: String,
-    cut_list: serde_json::Value,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderManifest {
+    version: u32,
+    render_id: String,
+    cut_list: RenderCutList,
+    output_key: String,
+}
+
+struct ProgressReporter<'a> {
+    lambda: aws_sdk_lambda::Client,
+    function: &'a str,
+    render_id: &'a str,
+    batch_job_id: &'a str,
+}
+
+impl ProgressReporter<'_> {
+    async fn publish(&self, percent: i32) -> Result<()> {
+        let payload = serde_json::json!({
+            "renderId": self.render_id,
+            "batchJobId": self.batch_job_id,
+            "percent": percent,
+        });
+        self.lambda
+            .invoke()
+            .function_name(self.function)
+            .invocation_type(InvocationType::Event)
+            .payload(Blob::new(serde_json::to_vec(&payload)?))
+            .send()
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicCutList {
+struct RenderCutList {
     version: String,
-    input_media: Vec<StreamosaicInputMedia>,
-    output_track: Vec<StreamosaicOutputTrack>,
+    input_media: Vec<RenderInputMedia>,
+    output_track: Vec<RenderOutputTrack>,
     #[serde(default)]
-    audio_mixing: Option<Vec<StreamosaicAudioMixing>>,
+    audio_mixing: Option<Vec<RenderAudioMixing>>,
     #[serde(default)]
-    overlay_tracks: Option<Vec<StreamosaicOverlayTrack>>,
+    overlay_tracks: Option<Vec<RenderOverlayTrack>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicInputMedia {
+struct RenderInputMedia {
     s3_location: String,
-    sections: Vec<StreamosaicMediaSection>,
+    sections: Vec<RenderMediaSection>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicMediaSection {
+struct RenderMediaSection {
     start_frame: i64,
     end_frame: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicOutputTrack {
+struct RenderOutputTrack {
     media_index: i64,
     section_index: i64,
     #[serde(default)]
-    transition_in: Option<StreamosaicTransition>,
+    transition_in: Option<RenderTransition>,
     #[serde(default)]
-    transition_out: Option<StreamosaicTransition>,
+    transition_out: Option<RenderTransition>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum StreamosaicTransitionType {
+enum RenderTransitionType {
     Cut,
     Fade,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicTransition {
+struct RenderTransition {
     #[serde(rename = "type")]
-    transition_type: StreamosaicTransitionType,
+    transition_type: RenderTransitionType,
     duration_frames: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicAudioMixing {
+struct RenderAudioMixing {
     source_channel: i64,
     output_channel: i64,
     #[serde(default)]
-    keyframes: Option<Vec<StreamosaicAudioKeyframe>>,
+    keyframes: Option<Vec<RenderAudioKeyframe>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StreamosaicAudioKeyframe {
+struct RenderAudioKeyframe {
     frame: i64,
     volume: f64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum StreamosaicOverlayType {
+enum RenderOverlayType {
     Alpha,
     Colorkey,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StreamosaicOverlayTrack {
+struct RenderOverlayTrack {
     media_index: i64,
     section_index: i64,
     start_frame: i64,
     #[serde(rename = "type")]
-    overlay_type: StreamosaicOverlayType,
+    overlay_type: RenderOverlayType,
     #[serde(default)]
     x: Option<f64>,
     #[serde(default)]
@@ -140,7 +164,11 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let render_job_id = exactly_one_argument()?;
+    let attempt_id = exactly_one_argument()?;
+    ensure!(
+        Uuid::parse_str(&attempt_id)?.to_string() == attempt_id,
+        "invalid render attempt ID"
+    );
     let batch_job_id =
         env::var("AWS_BATCH_JOB_ID").context("AWS_BATCH_JOB_ID is not set")?;
     let config: Config = Figment::new()
@@ -153,115 +181,83 @@ async fn main() -> Result<()> {
     let aws_config =
         aws_config::defaults(BehaviorVersion::latest()).load().await;
     let s3 = aws_sdk_s3::Client::new(&aws_config);
-    let mut postgres = gt_postgres::connect(&config.database, &aws_config)
+    let manifest = s3
+        .get_object()
+        .bucket(&config.staging_bucket)
+        .key(format!("inputs/{attempt_id}.json"))
+        .send()
         .await
-        .context("connect to Postgres")?;
-    let job =
-        load_render_job(&mut postgres, &render_job_id, &batch_job_id).await?;
-
-    if let Err(error) = process(&config, &s3, &mut postgres, &job).await {
-        let message = format!("{error:#}");
-        if let Err(update_error) =
-            mark_failed(&mut postgres, &job, &message).await
-        {
-            tracing::error!(%update_error, "could not persist render failure");
-            return Err(error.context(format!(
-                "also failed to persist failure state: {update_error:#}"
-            )));
-        }
-        return Err(error);
-    }
-
+        .context("load render input manifest")?;
+    let manifest: RenderManifest =
+        serde_json::from_slice(&manifest.body.collect().await?.into_bytes())
+            .context("decode render input manifest")?;
+    ensure!(
+        manifest.version == 1,
+        "unsupported render input manifest version"
+    );
+    validate_s3_key(&manifest.output_key)?;
+    let reporter = ProgressReporter {
+        lambda: aws_sdk_lambda::Client::new(&aws_config),
+        function: &config.reporter_function,
+        render_id: &manifest.render_id,
+        batch_job_id: &batch_job_id,
+    };
+    let render_seconds = process(
+        &config,
+        &s3,
+        &reporter,
+        manifest.cut_list,
+        &manifest.output_key,
+    )
+    .await?;
+    let result =
+        serde_json::json!({ "version": 1, "renderSeconds": render_seconds });
+    s3.put_object()
+        .bucket(&config.staging_bucket)
+        .key(format!("results/{attempt_id}/{batch_job_id}.json"))
+        .body(ByteStream::from(serde_json::to_vec(&result)?))
+        .content_type("application/json")
+        .send()
+        .await
+        .context("store render result manifest")?;
     Ok(())
 }
 
 fn exactly_one_argument() -> Result<String> {
     let mut args = env::args();
     let program = args.next().unwrap_or_else(|| "render_job_new".to_owned());
-    let Some(render_job_id) = args.next() else {
-        bail!("usage: {program} <renderJobId>");
+    let Some(attempt_id) = args.next() else {
+        bail!("usage: {program} <attemptId>");
     };
-    ensure!(args.next().is_none(), "usage: {program} <renderJobId>");
-    ensure!(!render_job_id.trim().is_empty(), "renderJobId is empty");
-    Ok(render_job_id)
-}
-
-async fn load_render_job(
-    client: &mut PgClient,
-    render_job_id: &str,
-    batch_job_id: &str,
-) -> Result<RenderJob> {
-    let transaction = client.transaction().await?;
-    let exists = transaction
-        .query_opt(
-            "SELECT id FROM render_jobs WHERE id = $1 FOR UPDATE",
-            &[&render_job_id],
-        )
-        .await
-        .context("lock render job")?;
-    ensure!(
-        exists.is_some(),
-        "render job {render_job_id} does not exist"
-    );
-
-    let row = transaction
-        .query_opt(
-            r"
-            SELECT r.id, r.episode_id, r.tenant_id, e.cut_list
-            FROM render_jobs AS r
-            JOIN episodes AS e
-              ON e.id = r.episode_id
-             AND e.tenant_id = r.tenant_id
-            WHERE r.id = $1
-              AND r.status = 'running'
-              AND r.glowing_telegram_id = $2
-              AND e.status = 'rendering'
-              AND e.cut_list IS NOT NULL
-            ",
-            &[&render_job_id, &batch_job_id],
-        )
-        .await
-        .context("query running render job and episode")?
-        .ok_or_else(|| {
-            anyhow!(
-                "render job {render_job_id} is not assigned to Batch job {batch_job_id}, is not running, has no matching rendering episode, or has no cut list"
-            )
-        })?;
-
-    let job = RenderJob {
-        id: row.get("id"),
-        batch_job_id: batch_job_id.to_owned(),
-        episode_id: row.get("episode_id"),
-        tenant_id: row.get("tenant_id"),
-        cut_list: row.get("cut_list"),
-    };
-    transaction.commit().await?;
-    Ok(job)
+    ensure!(args.next().is_none(), "usage: {program} <attemptId>");
+    Ok(attempt_id)
 }
 
 async fn process(
     config: &Config,
     s3: &aws_sdk_s3::Client,
-    postgres: &mut PgClient,
-    job: &RenderJob,
-) -> Result<()> {
-    let streamosaic: StreamosaicCutList =
-        serde_json::from_value(job.cut_list.clone())
-            .context("deserialize Streamosaic cut list")?;
-    let (cut_list, duration_frames) = normalize_cut_list(streamosaic)?;
-    let output_key = output_key(&job.tenant_id, &job.episode_id, &job.id)?;
-    let rendered_url = media_url(&config.media_domain, &output_key)?;
+    reporter: &ProgressReporter<'_>,
+    source: RenderCutList,
+    output_key: &str,
+) -> Result<i32> {
+    let (cut_list, duration_frames) = normalize_cut_list(source)?;
 
     let input_dir = tempfile::tempdir().context("create input directory")?;
     download_inputs(s3, &config.input_bucket, &cut_list, &input_dir).await?;
 
     let output = NamedTempFile::new().context("create output file")?;
-    run_ffmpeg(&cut_list, input_dir.path(), output.path(), duration_frames, postgres, job).await?;
-    upload_output(s3, &config.output_bucket, &output_key, output.path())
+    run_ffmpeg(
+        &cut_list,
+        input_dir.path(),
+        output.path(),
+        duration_frames,
+        reporter,
+    )
+    .await?;
+    upload_output(s3, &config.output_bucket, output_key, output.path())
         .await?;
 
-    let render_seconds = duration_seconds(duration_frames)?;
-    mark_completed(postgres, job, &rendered_url, render_seconds).await
+    duration_seconds(duration_frames)
 }
 
 async fn download_inputs(
@@ -333,7 +329,9 @@ struct ProgressThrottle {
 impl ProgressThrottle {
     fn should_write(&self, percent: i32, now: Instant) -> bool {
         percent > self.last_percent
-            && self.last_write.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+            && self.last_write.is_none_or(|last| {
+                now.duration_since(last) >= Duration::from_secs(5)
+            })
     }
 
     fn recorded(&mut self, percent: i32, now: Instant) {
@@ -344,19 +342,29 @@ impl ProgressThrottle {
 
 // Consume fixed-size chunks and discard oversized lines. A watch channel retains
 // only the latest frame, so slow database writes cannot block FFmpeg's stdout.
-async fn read_progress<R: AsyncRead + Unpin>(mut input: R, sender: watch::Sender<u64>) -> std::io::Result<()> {
+async fn read_progress<R: AsyncRead + Unpin>(
+    mut input: R,
+    sender: watch::Sender<u64>,
+) -> std::io::Result<()> {
     let mut chunk = [0_u8; 4096];
     let mut line = Vec::new();
     let mut oversized = false;
     loop {
         let count = input.read(&mut chunk).await?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         for &byte in &chunk[..count] {
             if byte == b'\n' {
                 if !oversized {
                     if let Some(frame) = parse_frame(&line) {
                         sender.send_if_modified(|current| {
-                            if frame > *current { *current = frame; true } else { false }
+                            if frame > *current {
+                                *current = frame;
+                                true
+                            } else {
+                                false
+                            }
                         });
                     }
                 }
@@ -373,15 +381,21 @@ async fn read_progress<R: AsyncRead + Unpin>(mut input: R, sender: watch::Sender
 }
 
 // Keep the end of stderr, where FFmpeg normally prints its fatal error.
-async fn read_stderr<R: AsyncRead + Unpin>(mut input: R) -> std::io::Result<Vec<u8>> {
+async fn read_stderr<R: AsyncRead + Unpin>(
+    mut input: R,
+) -> std::io::Result<Vec<u8>> {
     const LIMIT: usize = 16_000;
     let mut tail = Vec::new();
     let mut chunk = [0_u8; 4096];
     loop {
         let count = input.read(&mut chunk).await?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         tail.extend_from_slice(&chunk[..count]);
-        if tail.len() > LIMIT { tail.drain(..tail.len() - LIMIT); }
+        if tail.len() > LIMIT {
+            tail.drain(..tail.len() - LIMIT);
+        }
     }
     Ok(tail)
 }
@@ -391,29 +405,41 @@ async fn run_ffmpeg(
     input_dir: &Path,
     output: &Path,
     duration_frames: i64,
-    postgres: &PgClient,
-    job: &RenderJob,
+    reporter: &ProgressReporter<'_>,
 ) -> Result<()> {
-    let output = output.to_str().ok_or_else(|| anyhow!("output path is not valid UTF-8"))?;
-    let mut command = build_ffmpeg_command(cut_list, FRAME_RATE, output, RESOLUTION);
-    command.current_dir(input_dir).arg("-progress").arg("pipe:1");
-    run_render_command(&mut command, duration_frames, Some((postgres, job))).await
+    let output = output
+        .to_str()
+        .ok_or_else(|| anyhow!("output path is not valid UTF-8"))?;
+    let mut command =
+        build_ffmpeg_command(cut_list, FRAME_RATE, output, RESOLUTION);
+    command
+        .current_dir(input_dir)
+        .arg("-progress")
+        .arg("pipe:1");
+    run_render_command(&mut command, duration_frames, Some(reporter)).await
 }
 
 async fn run_render_command(
     command: &mut Command,
     duration_frames: i64,
-    database: Option<(&PgClient, &RenderJob)>,
+    reporter: Option<&ProgressReporter<'_>>,
 ) -> Result<()> {
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped())
-        .kill_on_drop(true).spawn().context("spawn ffmpeg render command")?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ffmpeg render command")?;
     let stdout = child.stdout.take().context("capture ffmpeg stdout")?;
     let stderr = child.stderr.take().context("capture ffmpeg stderr")?;
     let (sender, mut receiver) = watch::channel(0_u64);
     let progress_task = tokio::spawn(read_progress(stdout, sender));
     let stderr_task = tokio::spawn(read_stderr(stderr));
-    let mut throttle = ProgressThrottle { last_percent: 0, last_write: None };
-    let mut updates_enabled = database.is_some();
+    let mut throttle = ProgressThrottle {
+        last_percent: 0,
+        last_write: None,
+    };
+    let mut updates_enabled = reporter.is_some();
     let status = loop {
         tokio::select! {
             result = child.wait() => break result.context("wait for ffmpeg")?,
@@ -423,29 +449,33 @@ async fn run_render_command(
                 let Some(percent) = frame_percentage(frame, duration_frames) else { continue; };
                 let now = Instant::now();
                 if !throttle.should_write(percent, now) { continue; }
-                let (client, job) = database.expect("updates require a database");
-                let parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-                    &[&percent, &job.id, &job.episode_id, &job.tenant_id, &job.batch_job_id];
-                let update = client.execute(
-                    r"UPDATE render_jobs SET progress = GREATEST(COALESCE(progress, 0), $1), updated_at = NOW()
-                      WHERE id = $2 AND episode_id = $3 AND tenant_id = $4
-                        AND status = 'running' AND glowing_telegram_id = $5",
-                    parameters,
-                );
+                let update = reporter.expect("updates require a reporter").publish(percent);
                 match tokio::time::timeout(Duration::from_secs(5), update).await {
-                    Ok(Ok(0)) => { tracing::warn!("render job no longer running or assigned to this Batch job"); updates_enabled = false; }
-                    Ok(Ok(_)) => throttle.recorded(percent, now),
-                    Ok(Err(error)) => { tracing::warn!(%error, "could not update render progress"); throttle.recorded(percent, now); }
-                    Err(_) => { tracing::warn!("render progress update timed out"); throttle.recorded(percent, now); }
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "could not report render progress"),
+                    Err(_) => tracing::warn!("render progress report timed out"),
                 }
+                throttle.recorded(percent, now);
             }
         }
     };
-    let progress_result = progress_task.await.context("progress reader task failed")?;
-    let stderr = stderr_task.await.context("stderr reader task failed")?.context("read ffmpeg stderr")?;
+    let progress_result =
+        progress_task.await.context("progress reader task failed")?;
+    let stderr = stderr_task
+        .await
+        .context("stderr reader task failed")?
+        .context("read ffmpeg stderr")?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
-        let diagnostic: String = stderr.trim().chars().rev().take(4_000).collect::<String>().chars().rev().collect();
+        let diagnostic: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(4_000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         bail!("ffmpeg exited with {status}: {diagnostic}");
     }
     progress_result.context("read ffmpeg progress")?;
@@ -475,119 +505,8 @@ async fn upload_output(
     Ok(())
 }
 
-async fn mark_completed(
-    client: &mut PgClient,
-    job: &RenderJob,
-    rendered_url: &str,
-    render_seconds: i32,
-) -> Result<()> {
-    let transaction = client.transaction().await?;
-    transaction
-        .query_one(
-            "SELECT id FROM episodes WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-            &[&job.episode_id, &job.tenant_id],
-        )
-        .await?;
-    let render_jobs = transaction
-        .execute(
-            r"
-            UPDATE render_jobs
-            SET status = 'completed', progress = 100, error_message = NULL,
-                updated_at = NOW()
-            WHERE id = $1 AND episode_id = $2 AND tenant_id = $3
-              AND status = 'running' AND glowing_telegram_id = $4
-            ",
-            &[&job.id, &job.episode_id, &job.tenant_id, &job.batch_job_id],
-        )
-        .await?;
-    ensure!(render_jobs == 1, "render job is no longer running");
-
-    let episodes = transaction
-        .execute(
-            r"
-            UPDATE episodes
-            SET status = 'rendered', rendered_hls_url = $1, updated_at = NOW()
-            WHERE id = $2 AND tenant_id = $3 AND status = 'rendering'
-              AND NOT EXISTS (SELECT 1 FROM render_jobs
-                  WHERE episode_id = $2 AND tenant_id = $3
-                    AND id <> $4 AND status = 'running')
-            ",
-            &[&rendered_url, &job.episode_id, &job.tenant_id, &job.id],
-        )
-        .await?;
-    ensure!(episodes == 1, "episode is no longer rendering");
-
-    transaction
-        .execute(
-            r"
-            INSERT INTO usage_records
-                (id, tenant_id, resource_type, render_job_id, render_seconds)
-            VALUES ($1, $2, 'render_minutes', $3, $4)
-            ",
-            &[
-                &Uuid::now_v7().to_string(),
-                &job.tenant_id,
-                &job.id,
-                &render_seconds,
-            ],
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(())
-}
-
-async fn mark_failed(
-    client: &mut PgClient,
-    job: &RenderJob,
-    error: &str,
-) -> Result<()> {
-    let error: String = error.chars().take(4_000).collect();
-    let transaction = client.transaction().await?;
-    transaction
-        .query_one(
-            "SELECT id FROM episodes WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-            &[&job.episode_id, &job.tenant_id],
-        )
-        .await?;
-    let render_jobs = transaction
-        .execute(
-            r"
-            UPDATE render_jobs
-            SET status = 'failed', error_message = $1, updated_at = NOW()
-            WHERE id = $2 AND episode_id = $3 AND tenant_id = $4
-              AND status = 'running' AND glowing_telegram_id = $5
-            ",
-            &[
-                &error,
-                &job.id,
-                &job.episode_id,
-                &job.tenant_id,
-                &job.batch_job_id,
-            ],
-        )
-        .await?;
-    ensure!(render_jobs == 1, "render job is no longer running");
-
-    let episodes = transaction
-        .execute(
-            r"
-            UPDATE episodes
-            SET status = 'approved', updated_at = NOW()
-            WHERE id = $1 AND tenant_id = $2 AND status = 'rendering'
-              AND NOT EXISTS (SELECT 1 FROM render_jobs
-                  WHERE episode_id = $1 AND tenant_id = $2
-                    AND id <> $3 AND status = 'running')
-            ",
-            &[&job.episode_id, &job.tenant_id, &job.id],
-        )
-        .await?;
-    ensure!(episodes == 1, "episode is no longer rendering");
-    transaction.commit().await?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_lines)]
-fn normalize_cut_list(source: StreamosaicCutList) -> Result<(CutList, i64)> {
+fn normalize_cut_list(source: RenderCutList) -> Result<(CutList, i64)> {
     ensure!(source.version == "1.0.0", "unsupported cut list version");
     ensure!(
         !source.input_media.is_empty(),
@@ -654,9 +573,7 @@ fn normalize_cut_list(source: StreamosaicCutList) -> Result<(CutList, i64)> {
 
         if index > 0 {
             if let Some(transition) = &track.transition_in {
-                if transition.transition_type
-                    == StreamosaicTransitionType::Fade
-                {
+                if transition.transition_type == RenderTransitionType::Fade {
                     let previous = &source.output_track[index - 1];
                     let previous_section = referenced_section(
                         &source,
@@ -792,10 +709,10 @@ fn normalize_cut_list(source: StreamosaicCutList) -> Result<(CutList, i64)> {
 }
 
 fn referenced_section(
-    source: &StreamosaicCutList,
+    source: &RenderCutList,
     media_index: i64,
     section_index: i64,
-) -> Result<&StreamosaicMediaSection> {
+) -> Result<&RenderMediaSection> {
     let media_index =
         usize::try_from(media_index).context("negative mediaIndex")?;
     let section_index =
@@ -808,7 +725,7 @@ fn referenced_section(
 }
 
 fn validate_transition(
-    transition: Option<&StreamosaicTransition>,
+    transition: Option<&RenderTransition>,
     section_frames: i64,
     track_index: usize,
     field: &str,
@@ -819,7 +736,7 @@ fn validate_transition(
                 && transition.duration_frames <= section_frames,
             "outputTrack[{track_index}].{field}.durationFrames is invalid"
         );
-        if transition.transition_type == StreamosaicTransitionType::Fade {
+        if transition.transition_type == RenderTransitionType::Fade {
             ensure!(
                 transition.duration_frames > 0,
                 "outputTrack[{track_index}].{field} fade duration must be positive"
@@ -843,39 +760,6 @@ fn validate_s3_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn output_key(
-    tenant_id: &str,
-    episode_id: &str,
-    render_job_id: &str,
-) -> Result<String> {
-    for (name, value) in [
-        ("tenantId", tenant_id),
-        ("episodeId", episode_id),
-        ("renderJobId", render_job_id),
-    ] {
-        ensure!(
-            !value.is_empty()
-                && value != "."
-                && value != ".."
-                && !value.contains(['/', '\\', '\0']),
-            "{name} is not safe for an S3 key"
-        );
-    }
-    Ok(format!(
-        "new/renders/{tenant_id}/{episode_id}/{render_job_id}.mp4"
-    ))
-}
-
-fn media_url(media_domain: &str, key: &str) -> Result<String> {
-    let domain = media_domain.trim().trim_matches('/');
-    ensure!(!domain.is_empty(), "MEDIA_DOMAIN is empty");
-    ensure!(
-        !domain.contains("://") && !domain.contains(['/', '\\']),
-        "MEDIA_DOMAIN must be a host name"
-    );
-    Ok(format!("https://{domain}/{key}"))
-}
-
 fn duration_seconds(duration_frames: i64) -> Result<i32> {
     ensure!(duration_frames > 0, "timeline duration must be positive");
     let seconds = duration_frames
@@ -885,20 +769,20 @@ fn duration_seconds(duration_frames: i64) -> Result<i32> {
     i32::try_from(seconds).context("timeline duration exceeds database range")
 }
 
-impl From<StreamosaicTransitionType> for TransitionInType {
-    fn from(value: StreamosaicTransitionType) -> Self {
+impl From<RenderTransitionType> for TransitionInType {
+    fn from(value: RenderTransitionType) -> Self {
         match value {
-            StreamosaicTransitionType::Cut => Self::Cut,
-            StreamosaicTransitionType::Fade => Self::Fade,
+            RenderTransitionType::Cut => Self::Cut,
+            RenderTransitionType::Fade => Self::Fade,
         }
     }
 }
 
-impl From<StreamosaicOverlayType> for OverlayTrackType {
-    fn from(value: StreamosaicOverlayType) -> Self {
+impl From<RenderOverlayType> for OverlayTrackType {
+    fn from(value: RenderOverlayType) -> Self {
         match value {
-            StreamosaicOverlayType::Alpha => Self::Alpha,
-            StreamosaicOverlayType::Colorkey => Self::Colorkey,
+            RenderOverlayType::Alpha => Self::Alpha,
+            RenderOverlayType::Colorkey => Self::Colorkey,
         }
     }
 }
@@ -932,7 +816,10 @@ mod tests {
     #[test]
     fn throttle_requires_increasing_progress_and_elapsed_time() {
         let now = Instant::now();
-        let mut throttle = ProgressThrottle { last_percent: 0, last_write: None };
+        let mut throttle = ProgressThrottle {
+            last_percent: 0,
+            last_write: None,
+        };
         assert!(!throttle.should_write(0, now));
         assert!(throttle.should_write(1, now));
         throttle.recorded(1, now);
@@ -957,7 +844,10 @@ mod tests {
     async fn process_failure_retains_stderr_even_without_progress() {
         let mut command = Command::new("sh");
         command.args(["-c", "printf 'useful failure' >&2; exit 7"]);
-        let error = run_render_command(&mut command, 60, None).await.unwrap_err().to_string();
+        let error = run_render_command(&mut command, 60, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("useful failure"));
         assert!(error.contains('7'));
     }
@@ -993,7 +883,7 @@ mod tests {
 
     #[test]
     fn normalizes_duration_frames_and_computes_timeline() {
-        let source: StreamosaicCutList =
+        let source: RenderCutList =
             serde_json::from_value(cut_list_json()).unwrap();
         let (normalized, frames) = normalize_cut_list(source).unwrap();
 
@@ -1020,27 +910,13 @@ mod tests {
     fn rejects_unsafe_keys_and_invalid_references() {
         let mut value = cut_list_json();
         value["inputMedia"][0]["s3Location"] = json!("../secret.mp4");
-        let source: StreamosaicCutList =
-            serde_json::from_value(value).unwrap();
+        let source: RenderCutList = serde_json::from_value(value).unwrap();
         assert!(normalize_cut_list(source).is_err());
 
         let mut value = cut_list_json();
         value["outputTrack"][0]["sectionIndex"] = json!(9);
-        let source: StreamosaicCutList =
-            serde_json::from_value(value).unwrap();
+        let source: RenderCutList = serde_json::from_value(value).unwrap();
         assert!(normalize_cut_list(source).is_err());
-    }
-
-    #[test]
-    fn creates_deterministic_key_and_https_url() {
-        let key = output_key("tenant", "episode", "job").unwrap();
-        assert_eq!(key, "new/renders/tenant/episode/job.mp4");
-        assert_eq!(
-            media_url("media.example.com", &key).unwrap(),
-            "https://media.example.com/new/renders/tenant/episode/job.mp4"
-        );
-        assert!(output_key("../tenant", "episode", "job").is_err());
-        assert!(media_url("https://media.example.com", &key).is_err());
     }
 
     #[test]

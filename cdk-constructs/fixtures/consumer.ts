@@ -1,11 +1,14 @@
 import { strict as assert } from 'node:assert';
 import {
-  ServiceLambda, SERVICE_LAMBDA_CONTEXT, type ServiceLambdaDefaults,
+  RenderPipeline, ServiceLambda, SERVICE_LAMBDA_CONTEXT, type ServiceLambdaDefaults,
 } from '@saebyn/glowing-telegram-cdk-constructs';
 import { App, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
+import { JobQueue } from 'aws-cdk-lib/aws-batch';
 import { Repository } from 'aws-cdk-lib/aws-ecr';
+import { ContainerImage } from 'aws-cdk-lib/aws-ecs';
 import { RetentionDays } from 'aws-cdk-lib/aws-logs';
+import { Bucket } from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 
 const app = new App({ outdir: 'cdk.out' });
@@ -60,6 +63,16 @@ assert.throws(
   /logGroupRemovalPolicy must be retain, destroy, or retain-on-update-or-delete/,
 );
 
+const renderStack = new Stack(app, 'RenderConsumerStack');
+const pipeline = new RenderPipeline(renderStack, 'Render', {
+  jobQueue: JobQueue.fromJobQueueArn(renderStack, 'Queue', renderStack.formatArn({
+    service: 'batch', resource: 'job-queue', resourceName: 'render',
+  })),
+  image: ContainerImage.fromRegistry('example/renderer:v1'),
+  inputBucket: new Bucket(renderStack, 'Input'),
+  outputBucket: new Bucket(renderStack, 'Output'),
+  outputPrefix: 'renders/',
+});
 const template = Template.fromStack(stack);
 template.resourceCountIs('AWS::Lambda::Function', 3);
 template.resourceCountIs('AWS::Logs::LogGroup', 3);
@@ -91,6 +104,22 @@ template.hasResource('AWS::Logs::LogGroup', {
   DeletionPolicy: 'Retain',
   Properties: { LogGroupName: '/override/worker', RetentionInDays: 30 },
 });
+
+const renderTemplate = Template.fromStack(renderStack);
+renderTemplate.resourceCountIs('AWS::Events::EventBus', 1);
+renderTemplate.hasResourceProperties('AWS::Batch::JobDefinition', {
+  ContainerProperties: { Command: ['Ref::attempt_id'], Image: 'example/renderer:v1' },
+});
+renderTemplate.hasResourceProperties('AWS::Events::Rule', {
+  EventPattern: { source: ['aws.batch'], detail: { status: ['SUCCEEDED', 'FAILED'] } },
+  Targets: Match.arrayWith([Match.objectLike({ DeadLetterConfig: { Arn: Match.anyValue() } })]),
+});
+renderTemplate.hasResourceProperties('AWS::Lambda::Function', {
+  Handler: 'index.start',
+  Environment: { Variables: Match.objectLike({ EVENT_SOURCE: pipeline.eventSource, OUTPUT_PREFIX: 'renders/' }) },
+});
+renderTemplate.hasResourceProperties('AWS::Lambda::Function', { Handler: 'index.report' });
+assert.doesNotMatch(JSON.stringify(renderTemplate.toJSON()), /DATABASE_|secretsmanager:GetSecretValue|rds-db:connect/);
 app.synth();
 
 function imageUri(suffix: string) {

@@ -6,6 +6,9 @@ The `cdk.json` file tells the CDK Toolkit how to execute your app.
 
 For constructs intended to work in multiple host applications, see the
 [reusable constructs package and extraction rules](../cdk-constructs/README.md).
+Build that package (`cd ../cdk-constructs && npm ci && npm run build`) before
+running `npm ci` in this directory. Reinstall here after rebuilding the
+library to pick up local changes.
 
 ## Useful commands
 

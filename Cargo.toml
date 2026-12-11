@@ -44,6 +44,7 @@ aws-config = "1.8.15"
 aws-sdk-secretsmanager = { version = "1.103.0" }
 aws-sdk-s3 = { version = "1.127.0" }
 aws-sdk-dynamodb = { version = "1.110.0" }
+aws-sdk-lambda = "1"
 serde_dynamo = { version = "4", features = ["aws-sdk-dynamodb+1"] }
 aws_lambda_events = "1.1"
 axum-aws-lambda = "0.11.0"

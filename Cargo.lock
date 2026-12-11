@@ -312,10 +312,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-batch"
-version = "1.111.1"
+name = "aws-sdk-dynamodb"
+version = "1.110.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe6bf4c32c9b22dc0d255c3224930edba23797219dad6617488065251d1d11"
+checksum = "0c597424385739456cd04535982831c15bd58f97ca28c5bcb232c0d730d5cb39"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
@@ -336,14 +336,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-dynamodb"
-version = "1.110.0"
+name = "aws-sdk-lambda"
+version = "1.120.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c597424385739456cd04535982831c15bd58f97ca28c5bcb232c0d730d5cb39"
+checksum = "71e4fb08743829769afb7741924d2a0fd88a6020a9ef55bfc95b855bd6a145d7"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
  "aws-smithy-async",
+ "aws-smithy-eventstream",
  "aws-smithy-http",
  "aws-smithy-json",
  "aws-smithy-observability",
@@ -3111,7 +3112,7 @@ name = "pipeline"
 version = "0.1.0"
 dependencies = [
  "aws-config",
- "aws-sdk-batch",
+ "aws-sdk-lambda",
  "figment",
  "gt_postgres",
  "lambda_runtime",
@@ -3506,15 +3507,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aws-config",
+ "aws-sdk-lambda",
  "aws-sdk-s3",
  "figment",
  "gt_ffmpeg",
- "gt_postgres",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-postgres",
  "tracing",
  "tracing-subscriber",
  "types",
@@ -3535,6 +3535,7 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

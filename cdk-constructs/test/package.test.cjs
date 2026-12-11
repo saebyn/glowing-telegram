@@ -4,7 +4,7 @@ const { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = requi
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { test } = require('node:test');
-const { devDependencies } = require('../package.json');
+const { name, devDependencies } = require('../package.json');
 
 test('the packed package can be type-checked and loaded by a standalone CDK app', (t) => {
   const packageDir = resolve(__dirname, '..');
@@ -41,6 +41,13 @@ test('the packed package can be type-checked and loaded by a standalone CDK app'
     '--strict', '--target', 'ES2020', '--module', 'Node16', 'consumer.ts',
   ], consumerDir);
   runNode(['consumer.js'], consumerDir);
+  const runtime = join(consumerDir, 'node_modules', name, 'dist', 'renderRuntime', 'index.cjs');
+  runNode(['-e', `
+    const assert = require('node:assert/strict');
+    const runtime = require(process.argv[1]);
+    assert.equal(typeof runtime.start, 'function');
+    assert.equal(typeof runtime.report, 'function');
+  `, runtime], consumerDir);
 
   const template = JSON.parse(readFileSync(join(consumerDir, 'cdk.out', 'ConsumerStack.template.json'), 'utf8'));
   const lambdas = Object.values(template.Resources).filter(({ Type }) => Type === 'AWS::Lambda::Function');

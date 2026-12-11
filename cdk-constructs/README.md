@@ -51,6 +51,42 @@ winning. Keep secrets out of context. Without a log prefix or an explicit name,
 CloudFormation generates the log group name. Unless overridden, the group uses
 CDK's default retention period and is retained on stack deletion.
 
+## RenderPipeline
+
+`RenderPipeline` runs an AWS Batch renderer and reports its lifecycle on a
+dedicated EventBridge bus. It owns the starter and status Lambdas, a private
+manifest bucket with 14-day expiry, the job definition, and a failure queue
+with a CloudWatch alarm. It has no database dependency. Supply a Fargate job
+queue, a compatible renderer image, input and output buckets, and an output
+prefix (for example `renders/`). The worker subnets must be able to reach S3
+and the Lambda Invoke API. Enable `assignPublicIp` only when your network
+requires it.
+
+Invoke `pipeline.start` synchronously with `{ renderId, cutList }`. The cut
+list uses the version `1.0.0` render format with `inputMedia` and `outputTrack`.
+An accepted request returns `{ batchJobId }`; invalid inputs return
+`{ rejected }` with a reason. The same function accepts
+`{ operation: "cancel", batchJobId }` for jobs belonging to this pipeline.
+If the invocation response is lost, don't blindly resubmit: Batch submission
+does not provide an idempotency token.
+
+The worker gets an attempt ID as its sole argument and reads
+`inputs/<attemptId>.json` from `STAGING_BUCKET`. That version-1 manifest
+contains `renderId`, `cutList` and `outputKey`. Read source objects from
+`INPUT_BUCKET`, upload the MP4 to `outputKey` in `OUTPUT_BUCKET`, and write
+`results/<attemptId>/<AWS_BATCH_JOB_ID>.json` to `STAGING_BUCKET` before
+exiting successfully. The result is `{ "version": 1, "renderSeconds": 42 }`.
+To report progress, invoke `REPORTER_FUNCTION` asynchronously with
+`{ renderId, batchJobId, percent }` and a percentage from 1 to 99.
+
+Subscribe to `pipeline.eventBus` using `pipeline.eventSource` and the
+exported `RENDER_EVENT_TYPES`. All events carry `version: 1`, `renderId`
+and `batchJobId` in `detail`. `RenderProgress` also has `percent`,
+`RenderCompleted` has `outputKey` and `renderSeconds`, and `RenderFailed`
+has `reason`. Batch terminal events drive completion and failure, including
+failures that prevent the worker from starting. Consumers must tolerate
+duplicate and out-of-order delivery.
+
 ## What belongs here
 
 - **Reusable infrastructure behavior:** a construct should own a meaningful
