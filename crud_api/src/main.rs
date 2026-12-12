@@ -439,6 +439,12 @@ async fn create_record_handler(
         }
     };
 
+    if resource == "episodes" {
+        for item in &mut payload {
+            remove_upload_fields(item);
+        }
+    }
+
     // If user_scoped, inject user_id
     if table_config.user_scoped {
         if let Some(user) = user_id {
@@ -558,6 +564,9 @@ async fn update_record_handler(
 
     // For user_scoped resources, remove user_id from payload to prevent privilege escalation
     let mut sanitized_payload = payload.clone();
+    if resource == "episodes" {
+        remove_upload_fields(&mut sanitized_payload);
+    }
     if table_config.user_scoped {
         if let Some(obj) = sanitized_payload.as_object_mut() {
             obj.remove("user_id");
@@ -792,4 +801,34 @@ async fn get_many_related_records_handler(
             )
         }
     }
+}
+
+// The uploader trusts these fields when it asks for an owner's credentials.
+// Only queue admission and the upload worker may set them.
+fn remove_upload_fields(item: &mut serde_json::Value) {
+    if let Some(fields) = item.as_object_mut() {
+        for key in [
+            "user_id",
+            "youtube_connection_id",
+            "youtube_channel_id",
+            "youtube_upload_url",
+            "upload_status",
+            "upload_queue_timestamp",
+            "upload_resume_at_byte",
+        ] {
+            fields.remove(key);
+        }
+    }
+}
+
+#[test]
+fn ordinary_episode_writes_cannot_select_a_youtube_identity_or_session() {
+    let mut episode = json!({
+        "title": "ok", "user_id": "other", "youtube_connection_id": "id",
+        "youtube_channel_id": "channel", "youtube_upload_url": "url",
+        "upload_status": "ready_to_upload", "upload_queue_timestamp": 1,
+        "upload_resume_at_byte": 4,
+    });
+    remove_upload_fields(&mut episode);
+    assert_eq!(episode, json!({"title":"ok"}));
 }

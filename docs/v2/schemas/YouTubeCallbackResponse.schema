@@ -5,7 +5,7 @@
 	"properties": {
 		"url": {
       "type": "string",
-      "format": "uri",
+      "format": "uri-reference",
       "description": "The URL to redirect the client to after the authorization flow is complete."
     }
 	},

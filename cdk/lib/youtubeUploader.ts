@@ -16,7 +16,6 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as tasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
-import type * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import type TaskMonitoringConstruct from './taskMonitoring';
 import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
@@ -33,8 +32,8 @@ type YoutubeUploaderProps = {
   readonly episodeTable: ITable;
   readonly jobQueue: IJobQueue;
   readonly eventBus: IEventBus;
-  readonly youtubeAppSecret: secretsmanager.ISecret;
-  readonly youtubeUserSecretBasePath: string;
+  readonly management: lambda.IFunction;
+  readonly credentials: lambda.IFunction;
   readonly taskMonitoring: TaskMonitoringConstruct;
   readonly tagOrDigest?: string;
 };
@@ -51,8 +50,8 @@ export default class YoutubeUploader extends Construct {
       episodeTable,
       jobQueue,
       eventBus,
-      youtubeAppSecret,
-      youtubeUserSecretBasePath,
+      management,
+      credentials,
     } = props;
 
     const executionRole = new cdk.aws_iam.Role(
@@ -74,26 +73,7 @@ export default class YoutubeUploader extends Construct {
 
     episodeTable.grantReadWriteData(jobRole);
     mediaOutputBucket.grantRead(jobRole);
-    youtubeAppSecret.grantRead(jobRole);
-    jobRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: [
-          'secretsmanager:GetSecretValue',
-          'secretsmanager:PutSecretValue',
-        ],
-        resources: [
-          cdk.Arn.format(
-            {
-              service: 'secretsmanager',
-              resource: 'secret',
-              resourceName: `${youtubeUserSecretBasePath}/*`,
-              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-            },
-            cdk.Stack.of(this),
-          ),
-        ],
-      }),
-    );
+    credentials.grantInvoke(jobRole);
 
     const repo = cdk.aws_ecr.Repository.fromRepositoryName(
       this,
@@ -120,8 +100,7 @@ export default class YoutubeUploader extends Construct {
         environment: {
           EPISODE_RENDER_BUCKET: mediaOutputBucket.bucketName,
           EPISODE_TABLE_NAME: episodeTable.tableName,
-          USER_SECRET_PATH: props.youtubeUserSecretBasePath,
-          YOUTUBE_SECRET_ARN: youtubeAppSecret.secretArn,
+          YOUTUBE_CREDENTIALS_FUNCTION: credentials.functionName,
           MAX_RETRY_SECONDS: '3600',
           USER_AGENT: 'glowing-telegram/1.0',
           RUST_LOG: 'info',
@@ -379,8 +358,7 @@ export default class YoutubeUploader extends Construct {
           EPISODES_TABLE_NAME: episodeTable.tableName,
           STEPFUNCTION_ARN: stepFunction.stateMachineArn,
           EVENT_BUS_NAME: eventBus.eventBusName,
-          USER_SECRET_PATH: youtubeUserSecretBasePath,
-          YOUTUBE_SECRET_ARN: youtubeAppSecret.secretArn,
+          YOUTUBE_MANAGEMENT_FUNCTION: management.functionName,
           UPLOAD_READY_TO_UPLOAD: UPLOAD_READY_TO_UPLOAD,
         },
         initialPolicy: [
@@ -396,26 +374,12 @@ export default class YoutubeUploader extends Construct {
             actions: ['events:PutEvents'],
             resources: [eventBus.eventBusArn],
           }),
-          new iam.PolicyStatement({
-            actions: ['secretsmanager:GetSecretValue'],
-            resources: [
-              youtubeAppSecret.secretArn,
-              cdk.Arn.format(
-                {
-                  service: 'secretsmanager',
-                  resource: 'secret',
-                  resourceName: `${youtubeUserSecretBasePath}/*`,
-                  arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-                },
-                cdk.Stack.of(this),
-              ),
-            ],
-          }),
         ],
       },
       repository: 'youtube-uploader-lambda',
       tagOrDigest: props.tagOrDigest || undefined,
     }).lambda;
+    management.grantInvoke(this.apiLambda);
 
     new events.Rule(this, 'UploadCompleteEventRule', {
       eventBus,

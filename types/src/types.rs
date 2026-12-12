@@ -342,6 +342,12 @@ pub struct Episode {
     pub user_id: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_channel_id: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub youtube_connection_id: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub youtube_upload_url: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]

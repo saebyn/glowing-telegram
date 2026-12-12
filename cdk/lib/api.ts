@@ -11,7 +11,7 @@ import * as eventTargets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as batch from 'aws-cdk-lib/aws-batch';
-import type { ITable } from 'aws-cdk-lib/aws-dynamodb';
+import { AttributeType, BillingMode, Table, type ITable } from 'aws-cdk-lib/aws-dynamodb';
 import type * as sqs from 'aws-cdk-lib/aws-sqs';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
@@ -35,9 +35,7 @@ interface APIConstructProps {
   streamWidgetsTable: ITable;
   chatQueue: sqs.IQueue;
   openaiSecret: secretsmanager.ISecret;
-  youtubeAppSecret: secretsmanager.ISecret;
-
-  youtubeUserSecretBasePath: string;
+  youtubeManagement: lambda.IFunction;
   twitchUserSecretBasePath: string;
 
   youtubeUploaderAPILambda: lambda.IFunction;
@@ -114,41 +112,28 @@ export default class APIConstruct extends Construct {
 
     this.httpApi = httpApi;
 
+    // Keep only the current callback reference and Cognito session per user.
+    const youtubeAttempts = new Table(this, 'YouTubeAttempts', {
+      partitionKey: { name: 'ownerId', type: AttributeType.STRING },
+      billingMode: BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: 'expiresAt',
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
     const youtubeService = new ServiceLambda(this, 'YoutubeLambda', {
       lambdaOptions: {
         description: 'Youtube OAuth Lambda for Glowing-Telegram',
         timeout: cdk.Duration.seconds(30),
         environment: {
-          USER_SECRET_PATH: props.youtubeUserSecretBasePath,
-          YOUTUBE_SECRET_ARN: props.youtubeAppSecret.secretArn,
+          YOUTUBE_MANAGEMENT_FUNCTION: props.youtubeManagement.functionName,
+          YOUTUBE_ATTEMPTS_TABLE: youtubeAttempts.tableName,
         },
       },
       repository: 'youtube-lambda',
       tagOrDigest: props.tagOrDigest || undefined,
     });
 
-    props.youtubeAppSecret.grantRead(youtubeService.lambda);
-    youtubeService.lambda.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: [
-          // put, create, get secret values
-          'secretsmanager:GetSecretValue',
-          'secretsmanager:PutSecretValue',
-          'secretsmanager:CreateSecret',
-        ],
-        resources: [
-          cdk.Arn.format(
-            {
-              service: 'secretsmanager',
-              resource: 'secret',
-              resourceName: `${props.youtubeUserSecretBasePath}/*`,
-              arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-            },
-            cdk.Stack.of(this),
-          ),
-        ],
-      }),
-    );
+    props.youtubeManagement.grantInvoke(youtubeService.lambda);
+    youtubeAttempts.grant(youtubeService.lambda, 'dynamodb:PutItem', 'dynamodb:GetItem');
 
     // twitch lambda
     const twitchAppSecret = new secretsmanager.Secret(this, 'TwitchAppSecret', {

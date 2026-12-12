@@ -493,12 +493,7 @@ paths:
       tags:
         - authentication
         - youtube
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/YouTubeAuthRequest"
+      description: The server selects the owner, registered callback and scopes. No body is needed.
       responses:
         "200":
           description: Authorization URL
@@ -508,8 +503,12 @@ paths:
                 $ref: "#/components/schemas/AuthorizationUrlResponse"
         "400":
           $ref: "#/components/responses/Error"
-        "500":
-          $ref: "#/components/responses/Error"
+        "401":
+          description: Cognito session missing
+        "409":
+          description: Connection conflict or channel mismatch
+        "503":
+          description: Connection service unavailable
   /auth/youtube/callback:
     post:
       summary: Handle YouTube OAuth callback
@@ -531,26 +530,42 @@ paths:
                 $ref: "#/components/schemas/YouTubeCallbackResponse"
         "400":
           $ref: "#/components/responses/Error"
-        "500":
-          $ref: "#/components/responses/Error"
-  /auth/youtube/token:
+        "401":
+          description: Cognito session missing
+        "409":
+          description: Connection conflict or channel mismatch
+        "503":
+          description: Connection service unavailable
+  /auth/youtube/connection:
     get:
-      summary: Obtain YouTube access token
-      tags:
-        - authentication
-        - youtube
+      summary: Get the signed-in user's public YouTube connection
+      tags: [authentication, youtube]
       responses:
         "200":
-          description: Access token response
+          description: A public connection, or null if the user has never connected
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AccessTokenResponse"
+                type: object
+                required: [connection]
+                properties:
+                  connection:
+                    type: [object, "null"]
+                    additionalProperties: false
+                    required: [id, channelId, channelTitle, status]
+                    properties:
+                      id: { type: string, format: uuid }
+                      channelId: { type: string }
+                      channelTitle: { type: string }
+                      status:
+                        type: string
+                        enum: [connected, reauthorization_required, disconnected]
         "401":
-          description: Unauthorized - no valid token available
-          $ref: "#/components/responses/Error"
-        "500":
-          $ref: "#/components/responses/Error"
+          description: Cognito session missing
+        "409":
+          description: Multiple channels require resolution
+        "503":
+          description: Connection service unavailable
   /eventsub/chat/subscribe:
     post:
       summary: Subscribe to Twitch chat events
@@ -715,8 +730,13 @@ paths:
         "400":
           $ref: "#/components/responses/Error"
         "401":
-          description: Unauthorized - YouTube authentication required
-          $ref: "#/components/responses/Error"
+          description: Cognito session missing
+        "403":
+          description: Connect or reauthorize YouTube in the profile
+        "409":
+          description: Ambiguous channel, changed connection or episode unavailable for queueing
+        "503":
+          description: Unable to verify access
         "500":
           $ref: "#/components/responses/Error"
   /ws:

@@ -1,183 +1,165 @@
+use crate::{
+    structs::AppContext,
+    youtube::{Authorization, Connection, Result, failure},
+};
+use aws_sdk_dynamodb::types::AttributeValue as Attr;
 use axum::{
     Json,
-    extract::State,
-    http::{StatusCode, header},
-    response::IntoResponse,
+    extract::{FromRequestParts, State},
+    http::{StatusCode, request::Parts},
 };
-use gt_axum::cognito::CognitoUserId;
-use oauth2::{AuthorizationCode, CsrfToken, Scope, TokenResponse};
-use serde_json::json;
-use tracing::instrument;
-use types::{
-    AccessTokenResponse, AuthorizationUrlResponse, YouTubeAuthRequest,
-    YouTubeCallbackRequest, YouTubeCallbackResponse, YouTubeSessionSecret,
-};
+use chrono::Utc;
+use lambda_http::RequestExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::{structs::AppContext, youtube};
-
-#[instrument(skip(state))]
-pub async fn obtain_youtube_authorization_url_handler(
-    State(state): State<AppContext>,
-    CognitoUserId(cognito_user_id): CognitoUserId,
-    Json(request): Json<YouTubeAuthRequest>,
-) -> impl IntoResponse {
-    let Ok(client) = youtube::get_oauth_client(&state.youtube_credentials)
-    else {
-        return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-    };
-
-    let (authorize_url, csrf_state) = client
-        .authorize_url(CsrfToken::new_random)
-        .add_scopes(
-            request.scopes.iter().map(|scope| Scope::new(scope.clone())),
-        )
-        .add_extra_param("access_type", "offline")
-        .add_extra_param("prompt", "consent")
-        .url();
-
-    // store csrf_state and redirect_url in secrets manager
-    match gt_secrets::create_or_replace::<YouTubeSessionSecret>(
-        &state.secrets_manager,
-        &state.config.user_secret_path.secret_path(&cognito_user_id),
-        &gt_secrets::SessionSecret::new(
-            csrf_state.secret().to_string(),
-            request.redirect_uri.clone(),
-            request.scopes.clone(),
-        ),
-    )
-    .await
-    {
-        Ok(()) => (),
-        Err(e) => {
-            tracing::error!("failed to store in secrets manager: {:?}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-        }
-    };
-
-    let response = json!(AuthorizationUrlResponse {
-        url: authorize_url.to_string(),
-    });
-
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        Json(response),
-    )
-        .into_response()
+// API Gateway verifies the JWT. origin_jti identifies a Cognito refresh-token
+// family and stays stable if the browser refreshes its ID token during consent.
+pub struct Session {
+    owner: String,
+    id: String,
 }
 
-#[instrument(skip(state))]
-pub async fn youtube_callback_handler(
-    State(state): State<AppContext>,
-    CognitoUserId(cognito_user_id): CognitoUserId,
-    Json(request): Json<YouTubeCallbackRequest>,
-) -> impl IntoResponse {
-    let secret_id =
-        state.config.user_secret_path.secret_path(&cognito_user_id);
+impl<S: Send + Sync> FromRequestParts<S> for Session {
+    type Rejection = StatusCode;
 
-    let Ok(secret) = gt_secrets::get::<YouTubeSessionSecret>(
-        &state.secrets_manager,
-        &secret_id,
-    )
-    .await
-    else {
-        return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-    };
-
-    if secret.csrf_token != request.state {
-        tracing::error!("csrf_state mismatch");
-        return (StatusCode::UNAUTHORIZED,).into_response();
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> std::result::Result<Self, StatusCode> {
+        let claims = parts
+            .request_context_ref()
+            .and_then(|ctx| ctx.authorizer())
+            .and_then(|auth| auth.jwt.as_ref())
+            .map(|jwt| &jwt.claims)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let claim = |name: &str| {
+            claims
+                .get(name)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .ok_or(StatusCode::UNAUTHORIZED)
+        };
+        Ok(Self {
+            owner: claim("sub")?,
+            id: claim("origin_jti")?,
+        })
     }
-
-    let client = match youtube::get_oauth_client(&state.youtube_credentials) {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::error!("failed to get YouTube OAuth client: {:?}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-        }
-    };
-
-    let token_response = match client
-        .exchange_code(AuthorizationCode::new(request.code.clone()))
-        .request_async(oauth2::reqwest::async_http_client)
-        .await
-    {
-        Ok(token) => token,
-        Err(e) => {
-            tracing::error!("failed to exchange code: {:?}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-        }
-    };
-
-    match gt_secrets::set_tokens::<YouTubeSessionSecret>(
-        &state.secrets_manager,
-        &secret_id,
-        token_response.access_token().secret(),
-        token_response
-            .refresh_token()
-            .as_ref()
-            .map_or("", |t| t.secret()),
-        token_response.expires_in(),
-    )
-    .await
-    {
-        Ok(()) => {
-            tracing::info!("Tokens stored successfully in secrets manager");
-        }
-        Err(e) => {
-            tracing::error!("failed to store in secrets manager: {:?}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-        }
-    };
-
-    let response_body = YouTubeCallbackResponse {
-        url: secret.redirect_url,
-    };
-
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        Json(json!(response_body)),
-    )
-        .into_response()
 }
 
-#[instrument(skip(state))]
-pub async fn obtain_youtube_access_token_handler(
-    State(state): State<AppContext>,
-    CognitoUserId(cognito_user_id): CognitoUserId,
-) -> impl IntoResponse {
-    let secret_id =
-        state.config.user_secret_path.secret_path(&cognito_user_id);
+pub async fn status(
+    State(app): State<AppContext>,
+    session: Session,
+) -> Result<Json<Value>> {
+    let connection = app.connection(&session.owner).await?;
+    Ok(Json(json!({"connection":connection})))
+}
 
-    let secret = match gt_secrets::get::<YouTubeSessionSecret>(
-        &state.secrets_manager,
-        &secret_id,
-    )
-    .await
+pub async fn authorize(
+    State(app): State<AppContext>,
+    session: Session,
+) -> Result<Json<Value>> {
+    let current = app.connection(&session.owner).await?;
+    let attempt: Authorization = app
+        .invoke(json!({
+            "operation":"beginAuthorization", "ownerId":session.owner,
+            "connectionId": current.map(|connection| connection.id),
+        }))
+        .await?;
+    // Only the latest initiated attempt can be completed. Never persist the
+    // authorization URL, plaintext state, verifier or Google code here.
+    app.db
+        .put_item()
+        .table_name(&app.attempts)
+        .item("ownerId", Attr::S(session.owner))
+        .item("sessionId", Attr::S(session.id))
+        .item("attemptId", Attr::S(attempt.attempt_id))
+        .item(
+            "expiresAt",
+            Attr::N((Utc::now().timestamp() + 900).to_string()),
+        )
+        .send()
+        .await
+        .map_err(|_| failure("SERVICE_UNAVAILABLE"))?;
+    Ok(Json(json!({"url":attempt.authorization_url})))
+}
+
+#[derive(Deserialize)]
+pub struct Callback {
+    code: String,
+    state: String,
+}
+
+fn complete_request(
+    session: &Session,
+    attempt: &std::collections::HashMap<String, Attr>,
+    callback: &Callback,
+) -> Result<Value> {
+    let invalid = || failure("AUTHORIZATION_INVALID");
+    if attempt.get("ownerId") != Some(&Attr::S(session.owner.clone()))
+        || attempt.get("sessionId") != Some(&Attr::S(session.id.clone()))
     {
-        Ok(secret) => secret,
-        Err(e) => {
-            tracing::error!("failed to get secret: {:?}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR,).into_response();
-        }
-    };
+        return Err(invalid());
+    }
+    let attempt_id = attempt
+        .get("attemptId")
+        .and_then(|a| a.as_s().ok())
+        .ok_or_else(invalid)?;
+    Ok(json!({
+        "operation":"completeAuthorization", "ownerId":session.owner, "attemptId":attempt_id,
+        "code":callback.code, "state":callback.state
+    }))
+}
 
-    let Some(access_token) = secret.access_token else {
-        tracing::warn!("access_token not found in secret");
-        return (StatusCode::UNAUTHORIZED,).into_response();
-    };
+pub async fn callback(
+    State(app): State<AppContext>,
+    session: Session,
+    Json(body): Json<Callback>,
+) -> Result<Json<Value>> {
+    let result = app
+        .db
+        .get_item()
+        .table_name(&app.attempts)
+        .key("ownerId", Attr::S(session.owner.clone()))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|_| failure("SERVICE_UNAVAILABLE"))?;
+    let attempt = result
+        .item()
+        .ok_or_else(|| failure("AUTHORIZATION_INVALID"))?;
+    // The service enforces expiry and consumes the attempt conditionally.
+    let _: Connection = app
+        .invoke(complete_request(&session, attempt, &body)?)
+        .await?;
+    Ok(Json(json!({"url":"/profile"})))
+}
 
-    let response_body = AccessTokenResponse {
-        access_token,
-        broadcaster_id: String::new(),
-        login: String::new(),
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        Json(json!(response_body)),
-    )
-        .into_response()
+    #[test]
+    fn callback_cannot_choose_the_owner_session_or_attempt() {
+        let mut session = Session {
+            owner: "user".into(),
+            id: "first".into(),
+        };
+        let row = std::collections::HashMap::from([
+            ("ownerId".into(), Attr::S("user".into())),
+            ("sessionId".into(), Attr::S("first".into())),
+            ("attemptId".into(), Attr::S("stored".into())),
+        ]);
+        let body = serde_json::from_value(json!({
+            "code":"code", "state":"state", "ownerId":"foreign", "attemptId":"forged"
+        })).unwrap();
+        let request = complete_request(&session, &row, &body).unwrap();
+        assert_eq!(request["ownerId"], "user");
+        assert_eq!(request["attemptId"], "stored");
+        session.id = "second".into();
+        assert!(complete_request(&session, &row, &body).is_err());
+        session.id = "first".into();
+        session.owner = "other".into();
+        assert!(complete_request(&session, &row, &body).is_err());
+    }
 }

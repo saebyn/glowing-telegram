@@ -5,8 +5,7 @@ use reqwest::Url;
 use serde_json::json;
 use tokio::io::AsyncSeekExt;
 use tracing::instrument;
-use types::utils::YouTubeCredentials;
-use types::{Episode, YouTubeSessionSecret};
+use types::Episode;
 
 pub enum UploadStatus {
     Success { video_id: String },
@@ -158,7 +157,7 @@ impl std::error::Error for YouTubeError {}
 
 const BASE_WAIT_TIME: u64 = 1000;
 
-#[instrument]
+#[instrument(skip_all)]
 async fn get_upload_status(
     http_client: &reqwest::Client,
     file_size: u64,
@@ -179,7 +178,7 @@ async fn get_upload_status(
         .await
 }
 
-#[instrument]
+#[instrument(skip_all)]
 async fn handle_chunked_upload(
     http_client: &reqwest::Client,
     file: &mut tokio::fs::File,
@@ -210,14 +209,12 @@ async fn handle_chunked_upload(
     let file = file.try_clone().await?;
     let response = request.body(file).send().await?;
 
-    tracing::trace!("Response: {:?}", response);
-
     ResponseAttempt::new(response, 0)
         .determine_upload_status()
         .await
 }
 
-#[instrument(skip(reqwest_client, access_token, video_file))]
+#[instrument(skip_all)]
 pub async fn upload_to_youtube(
     reqwest_client: &reqwest::Client,
     access_token: &str,
@@ -309,8 +306,6 @@ pub async fn create_upload_url(
         .send()
         .await?;
 
-    tracing::trace!("Response: {:?}", response);
-
     let location = response
         .headers()
         .get("Location")
@@ -320,68 +315,27 @@ pub async fn create_upload_url(
     Ok(location.to_string())
 }
 
-pub async fn get_access_token(
-    secrets_manager_client: &aws_sdk_secretsmanager::Client,
-    youtube_secret_arn: &str,
-    access_token_path: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let credentials = match secrets_manager_client
-        .get_secret_value()
-        .secret_id(youtube_secret_arn)
-        .send()
-        .await
-    {
-        Ok(secret) => {
-            match serde_json::from_str::<YouTubeCredentials>(
-                secret.secret_string.as_deref().unwrap_or("{}"),
-            ) {
-                Ok(credentials) => credentials,
-                Err(e) => {
-                    tracing::error!("failed to parse YouTube secret: {:?}", e);
-                    return Err(e.into());
-                }
-            }
-        }
-        Err(e) => {
-            tracing::error!("failed to get YouTube secret: {:?}", e);
-            return Err(e.into());
-        }
-    };
+pub fn is_upload_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.port().is_none()
+            && matches!(
+                url.host_str(),
+                Some("www.googleapis.com" | "youtube.googleapis.com")
+            )
+            && url.path() == "/upload/youtube/v3/videos"
+    })
+}
 
-    tracing::info!("Getting YouTube session secret: {}", access_token_path);
-    let session = gt_secrets::get::<YouTubeSessionSecret>(
-        secrets_manager_client,
-        access_token_path,
-    )
-    .await?;
-
-    let Some(refresh_token) = session.refresh_token else {
-        tracing::error!("Refresh token not found in secret");
-        return Err("Refresh token not found".into());
-    };
-
-    // use the refresh token to get a new access token
-    let response = reqwest::Client::new()
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("client_id", credentials.client_id),
-            (
-                "client_secret",
-                credentials.client_secret.expose_secret().clone(),
-            ),
-            ("refresh_token", refresh_token),
-            ("grant_type", "refresh_token".to_string()),
-        ])
-        .send()
-        .await?;
-
-    let response_json: serde_json::Value = response.json().await?;
-
-    let access_token = response_json
-        .get("access_token")
-        .ok_or("access_token not found in response")?
-        .as_str()
-        .ok_or("access_token not a string")?;
-
-    Ok(access_token.to_string())
+#[test]
+fn only_send_tokens_to_youtube_upload_sessions() {
+    assert!(is_upload_url(
+        "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=abc"
+    ));
+    assert!(!is_upload_url(
+        "https://www.googleapis.com.example/upload/youtube/v3/videos"
+    ));
+    assert!(!is_upload_url(
+        "http://www.googleapis.com/upload/youtube/v3/videos"
+    ));
 }

@@ -297,6 +297,8 @@ export interface Episode {
     upload_resume_at_byte?: number;
     upload_status?:         UploadStatus;
     user_id?:               string;
+    youtube_channel_id?:    string;
+    youtube_connection_id?: string;
     youtube_upload_url?:    string;
     youtube_video_id?:      string;
 }
@@ -770,7 +772,7 @@ export interface YouTubeUploadRequest {
     /**
      * Array of episode IDs to upload to YouTube
      */
-    episode_ids: string[];
+    episode_ids: [string, ...string[]];
 }
 
 export interface YouTubeUploadResponse {

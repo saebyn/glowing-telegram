@@ -39,6 +39,15 @@
 			"type": "object",
 			"$ref": "./CutList.schema"
 		},
+		"youtube_connection_id": {
+			"type": "string",
+			"format": "uuid",
+			"readOnly": true
+		},
+		"youtube_channel_id": {
+			"type": "string",
+			"readOnly": true
+		},
 		"youtube_video_id": {
 			"type": "string"
 		},
