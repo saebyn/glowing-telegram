@@ -7,7 +7,7 @@ import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 
-import ServiceLambdaConstruct from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 
 interface MediaServeConstructProps {
   mediaOutputBucket: s3.IBucket;
@@ -71,7 +71,7 @@ export default class MediaServeConstruct extends Construct {
       },
     );
 
-    const playlistLambda = new ServiceLambdaConstruct(
+    const playlistLambda = new ServiceLambda(
       this,
       'PlaylistMediaLambda',
       {
@@ -85,8 +85,8 @@ export default class MediaServeConstruct extends Construct {
             DEFAULT_FPS: '60',
           },
         },
-        name: 'media-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'media-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
       },
     );
 

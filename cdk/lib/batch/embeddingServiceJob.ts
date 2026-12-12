@@ -9,7 +9,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/serviceLambda';
+import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface EmbeddingServiceConstructProps {
   videoMetadataTable: dynamodb.ITable;

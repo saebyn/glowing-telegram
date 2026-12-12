@@ -105,7 +105,6 @@ export default class AppStack extends cdk.Stack {
       outputBucket: dataStore.outputBucket,
       videoMetadataTable: dataStore.videoMetadataTable,
       videoArchiveBucket: dataStore.videoArchive,
-      enableAutomaticIngestion: true,
       tagOrDigest,
     });
 

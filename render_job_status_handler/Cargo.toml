@@ -2,7 +2,7 @@
 name = "render_job_status_handler"
 version = "0.1.0"
 edition = "2024"
-description = "Streamosaic render Batch failure status handler"
+description = "Applies render lifecycle events to Postgres"
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -20,6 +20,7 @@ tokio = { workspace = true }
 tokio-postgres = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

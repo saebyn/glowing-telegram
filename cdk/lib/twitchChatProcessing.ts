@@ -5,7 +5,7 @@ import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaEventSources from 'aws-cdk-lib/aws-lambda-event-sources';
 import type * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import ServiceLambdaConstruct from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 
 interface TwitchChatProcessingProps {
   chatMessagesTable: dynamodb.ITable;
@@ -32,7 +32,7 @@ export default class TwitchChatProcessingConstruct extends Construct {
     });
 
     // Create Lambda to process chat messages from SQS
-    const chatProcessor = new ServiceLambdaConstruct(
+    const chatProcessor = new ServiceLambda(
       this,
       'ChatProcessorLambda',
       {
@@ -45,8 +45,8 @@ export default class TwitchChatProcessingConstruct extends Construct {
             CHAT_MESSAGE_TTL_DAYS: '365', // Set TTL for chat messages
           },
         },
-        name: 'chat-processor-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'chat-processor-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
       },
     );
 

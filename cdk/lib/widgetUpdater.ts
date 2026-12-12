@@ -6,7 +6,7 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import ServiceLambdaConstruct from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 
 export interface WidgetUpdaterConstructProps {
   streamWidgetsTable: dynamodb.ITable;
@@ -17,9 +17,9 @@ export default class WidgetUpdaterConstruct extends Construct {
   constructor(scope: Construct, id: string, props: WidgetUpdaterConstructProps) {
     super(scope, id);
 
-    const service = new ServiceLambdaConstruct(this, 'WidgetUpdaterService', {
-      name: 'widget-updater-lambda',
-      tagOrDigest: props.tagOrDigest,
+    const service = new ServiceLambda(this, 'WidgetUpdaterService', {
+      repository: 'widget-updater-lambda',
+      tagOrDigest: props.tagOrDigest || undefined,
       lambdaOptions: {
         timeout: cdk.Duration.seconds(1),
         memorySize: 256,

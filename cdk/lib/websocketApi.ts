@@ -8,7 +8,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { WebSocketLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import { WebSocketLambdaAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
-import ServiceLambdaConstruct from './util/serviceLambda';
+import { ServiceLambda } from '@saebyn/glowing-telegram-cdk-constructs';
 
 interface WebSocketAPIConstructProps {
   tagOrDigest?: string;
@@ -72,16 +72,16 @@ export default class WebSocketAPIConstruct extends Construct {
     );
 
     // Create the authorizer Lambda for WebSocket API (Docker)
-    const authorizerService = new ServiceLambdaConstruct(
+    const authorizerService = new ServiceLambda(
       this,
       'AuthorizerLambda',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['authorizer.handler'],
         lambdaOptions: {
           description: 'WebSocket Authorizer Lambda',
           timeout: cdk.Duration.seconds(10),
-          handler: 'authorizer.handler',
           environment: {
             USER_POOL_ID: props.userPool.userPoolId,
             USER_POOL_CLIENT_ID: props.userPoolClient.userPoolClientId,
@@ -93,16 +93,16 @@ export default class WebSocketAPIConstruct extends Construct {
     const authorizerLambda = authorizerService.lambda;
 
     // Create Lambda for handling WebSocket connect events (Docker)
-    const connectService = new ServiceLambdaConstruct(
+    const connectService = new ServiceLambda(
       this,
       'ConnectHandler',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['connect.handler'],
         lambdaOptions: {
           description: 'WebSocket Connect Handler',
           timeout: cdk.Duration.seconds(30),
-          handler: 'connect.handler',
           environment: {
             CONNECTIONS_TABLE: this.connectionsTable.tableName,
           },
@@ -112,16 +112,16 @@ export default class WebSocketAPIConstruct extends Construct {
     const connectHandler = connectService.lambda;
 
     // Create Lambda for handling WebSocket disconnect events (Docker)
-    const disconnectService = new ServiceLambdaConstruct(
+    const disconnectService = new ServiceLambda(
       this,
       'DisconnectHandler',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['disconnect.handler'],
         lambdaOptions: {
           description: 'WebSocket Disconnect Handler',
           timeout: cdk.Duration.seconds(30),
-          handler: 'disconnect.handler',
           environment: {
             CONNECTIONS_TABLE: this.connectionsTable.tableName,
           },
@@ -131,16 +131,16 @@ export default class WebSocketAPIConstruct extends Construct {
     const disconnectHandler = disconnectService.lambda;
 
     // Create Lambda for handling WebSocket messages (Python)
-    const messageService = new ServiceLambdaConstruct(
+    const messageService = new ServiceLambda(
       this,
       'MessageHandler',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['message.handler'],
         lambdaOptions: {
           description: 'WebSocket Message Handler',
           timeout: cdk.Duration.seconds(30),
-          handler: 'message.handler',
           environment: {
             CONNECTIONS_TABLE: this.connectionsTable.tableName,
             STREAM_WIDGETS_TABLE: props.streamWidgetsTable.tableName,
@@ -152,16 +152,16 @@ export default class WebSocketAPIConstruct extends Construct {
     const messageHandler = messageService.lambda;
 
     // Create Lambda for handling task changes and publishing to WebSocket (Python)
-    const taskChangeService = new ServiceLambdaConstruct(
+    const taskChangeService = new ServiceLambda(
       this,
       'TaskChangeHandler',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['task_change.handler'],
         lambdaOptions: {
           description: 'WebSocket Task Change Handler',
           timeout: cdk.Duration.seconds(30),
-          handler: 'task_change.handler',
           environment: {
             CONNECTIONS_TABLE: this.connectionsTable.tableName,
             WEBSOCKET_ENDPOINT: this.webSocketStage.url
@@ -255,16 +255,16 @@ export default class WebSocketAPIConstruct extends Construct {
     );
 
     // Create Lambda for handling widget changes and broadcasting to WebSocket (Python)
-    const widgetChangeService = new ServiceLambdaConstruct(
+    const widgetChangeService = new ServiceLambda(
       this,
       'WidgetChangeHandler',
       {
-        name: 'websocket-lambda',
-        tagOrDigest: props.tagOrDigest,
+        repository: 'websocket-lambda',
+        tagOrDigest: props.tagOrDigest || undefined,
+        command: ['widget_change.handler'],
         lambdaOptions: {
           description: 'WebSocket Widget Change Handler',
           timeout: cdk.Duration.seconds(30),
-          handler: 'widget_change.handler',
           environment: {
             CONNECTIONS_TABLE: this.connectionsTable.tableName,
             WEBSOCKET_ENDPOINT: this.webSocketStage.url,

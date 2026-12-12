@@ -17,6 +17,16 @@
     ]
   },
   "context": {
+    "@saebyn/glowing-telegram-cdk-constructs:serviceLambda": {
+      "repositoryPrefix": "glowing-telegram",
+      "tagOrDigest": "latest",
+      "logGroupPrefix": "/glowing-telegram/lambda",
+      "logRetentionDays": 7,
+      "logGroupRemovalPolicy": "destroy",
+      "environment": {
+        "RUST_LOG": "info"
+      }
+    },
     "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
     "@aws-cdk/core:checkSecretUsage": true,
     "@aws-cdk/core:target-partitions": [

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aws_config::BehaviorVersion;
-use aws_sdk_batch::Client as BatchClient;
+use aws_sdk_lambda::{Client as LambdaClient, primitives::Blob};
 use figment::{Figment, providers::Env};
 use gt_postgres::PostgresConfig;
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
@@ -13,8 +13,7 @@ use tokio_postgres::{Client as PgClient, Transaction};
 struct Config {
     #[serde(flatten)]
     postgres: PostgresConfig,
-    render_job_definition: String,
-    render_job_queue: String,
+    render_start_function: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -40,24 +39,11 @@ struct AcceptedResponse {
     accepted: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CutListShape {
-    version: String,
-    input_media: Vec<serde_json::Value>,
-    output_track: Vec<serde_json::Value>,
-    #[serde(default, rename = "audioMixing")]
-    _audio_mixing: Option<serde_json::Value>,
-    #[serde(default, rename = "overlayTracks")]
-    _overlay_tracks: Option<serde_json::Value>,
-}
-
-impl CutListShape {
-    fn is_renderable(&self) -> bool {
-        self.version == "1.0.0"
-            && !self.input_media.is_empty()
-            && !self.output_track.is_empty()
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderSubmission {
+    batch_job_id: Option<String>,
+    rejected: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,7 +77,7 @@ fn start_decision(
 
 #[derive(Clone)]
 struct AppContext {
-    batch: BatchClient,
+    lambda: LambdaClient,
     config: Config,
     database: Arc<tokio::sync::Mutex<PgClient>>,
 }
@@ -106,9 +92,9 @@ enum StartRenderError {
     RenderJobNotPending,
     #[error("database operation failed: {0}")]
     Database(#[from] tokio_postgres::Error),
-    #[error("AWS Batch submission failed: {0}")]
+    #[error("Render submission failed: {0}")]
     Submit(String),
-    #[error("AWS Batch returned no job ID")]
+    #[error("Render pipeline returned no Batch job ID")]
     MissingBatchJobId,
     #[error(
         "database operation failed after Batch submission: {database}; Batch cleanup failed: {cleanup}"
@@ -137,25 +123,35 @@ where
     Ok(value)
 }
 
-fn render_job_name(render_job_id: &str) -> String {
-    const PREFIX: &str = "render-";
-    const MAX_JOB_NAME_LEN: usize = 128;
-
-    let safe_id: String = render_job_id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric()
-                || character == '-'
-                || character == '_'
-            {
-                character
-            } else {
-                '-'
-            }
-        })
-        .take(MAX_JOB_NAME_LEN - PREFIX.len())
-        .collect();
-    format!("{PREFIX}{safe_id}")
+async fn invoke_pipeline(
+    context: &AppContext,
+    payload: serde_json::Value,
+) -> Result<Blob, String> {
+    let response = context
+        .lambda
+        .invoke()
+        .function_name(&context.config.render_start_function)
+        .payload(Blob::new(payload.to_string().into_bytes()))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.function_error().is_some() {
+        let error = response
+            .payload()
+            .and_then(|body| {
+                serde_json::from_slice::<serde_json::Value>(body.as_ref()).ok()
+            })
+            .and_then(|body| {
+                body["errorMessage"]
+                    .as_str()
+                    .map(|message| message.chars().take(4_000).collect())
+            })
+            .unwrap_or_else(|| "Render pipeline invocation failed".to_owned());
+        return Err(error);
+    }
+    response
+        .payload
+        .ok_or_else(|| "Render pipeline response was empty".to_owned())
 }
 
 async fn fail_pending_render(
@@ -278,12 +274,9 @@ async fn start_render(
         return Err(StartRenderError::RenderJobNotPending);
     };
 
-    let job_name = render_job_name(&request.render_job_id);
     let episode_status: String = episode.get("status");
     let cut_list: Option<serde_json::Value> = episode.get("cut_list");
-    let has_cut_list = cut_list
-        .and_then(|value| serde_json::from_value::<CutListShape>(value).ok())
-        .is_some_and(|cut_list| cut_list.is_renderable());
+    let has_cut_list = cut_list.is_some();
     let render_status: String = render_job.get("status");
     let existing_batch_job_id: Option<String> =
         render_job.get("glowing_telegram_id");
@@ -310,25 +303,34 @@ async fn start_render(
         StartDecision::Submit => {}
     }
 
-    let submission = match context
-        .batch
-        .submit_job()
-        .job_name(&job_name)
-        .job_queue(&context.config.render_job_queue)
-        .job_definition(&context.config.render_job_definition)
-        .parameters("render_job_id", &request.render_job_id)
-        .send()
-        .await
-    {
+    let submission = invoke_pipeline(
+        context,
+        serde_json::json!({
+            "renderId": request.render_job_id,
+            "cutList": cut_list,
+        }),
+    )
+    .await;
+    let submission = match submission
+        .map_err(StartRenderError::Submit)
+        .and_then(|body| {
+            serde_json::from_slice::<RenderSubmission>(body.as_ref())
+                .map_err(|_| StartRenderError::MissingBatchJobId)
+        }) {
         Ok(submission) => submission,
-        Err(submit_error) => {
-            let error = StartRenderError::Submit(submit_error.to_string());
+        Err(error) => {
             fail_pending_render(transaction, request, &error.to_string())
                 .await?;
             return Err(error);
         }
     };
-    let Some(batch_job_id) = submission.job_id().map(str::to_owned) else {
+    if let Some(reason) = submission.rejected {
+        fail_pending_render(transaction, request, &reason).await?;
+        return Ok(AcceptedResponse { accepted: false });
+    }
+    let Some(batch_job_id) =
+        submission.batch_job_id.filter(|id| !id.is_empty())
+    else {
         let error = StartRenderError::MissingBatchJobId;
         fail_pending_render(transaction, request, &error.to_string()).await?;
         return Err(error);
@@ -355,13 +357,13 @@ async fn start_render(
     .await;
 
     if let Err(database_error) = database_result {
-        let cleanup = context
-            .batch
-            .terminate_job()
-            .job_id(&batch_job_id)
-            .reason("pipeline database transaction failed")
-            .send()
-            .await;
+        let cleanup = invoke_pipeline(
+            context,
+            serde_json::json!({
+                "operation": "cancel", "batchJobId": batch_job_id,
+            }),
+        )
+        .await;
         return match cleanup {
             Ok(_) => {
                 let message = format!(
@@ -417,7 +419,15 @@ async fn main() -> Result<(), Error> {
         aws_config::defaults(BehaviorVersion::latest()).load().await;
     let database = gt_postgres::connect(&config.postgres, &aws_config).await?;
     let context = Arc::new(AppContext {
-        batch: BatchClient::new(&aws_config),
+        // The child may have submitted a job before an invocation response is lost.
+        lambda: LambdaClient::from_conf(
+            aws_sdk_lambda::config::Builder::from(&aws_config)
+                .retry_config(
+                    aws_sdk_lambda::config::retry::RetryConfig::standard()
+                        .with_max_attempts(1),
+                )
+                .build(),
+        ),
         config,
         database: Arc::new(tokio::sync::Mutex::new(database)),
     });
@@ -481,25 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_canonical_renderable_cut_lists() {
-        let canonical: CutListShape =
-            serde_json::from_value(serde_json::json!({
-                "version": "1.0.0",
-                "inputMedia": [{"s3Location": "source.mkv", "sections": []}],
-                "outputTrack": [{"mediaIndex": 0, "sectionIndex": 0}]
-            }))
-            .unwrap();
-        assert!(canonical.is_renderable());
-
-        let simplified =
-            serde_json::from_value::<CutListShape>(serde_json::json!({
-                "clipIds": ["clip"],
-                "trims": {}
-            }));
-        assert!(simplified.is_err());
-    }
-
-    #[test]
     fn competing_pending_job_is_failed_after_episode_starts_rendering() {
         assert_eq!(
             start_decision("rendering", true, "pending", None),
@@ -509,29 +500,5 @@ mod tests {
             start_decision("rendering", true, "running", Some("batch-job-id")),
             StartDecision::AlreadyRunning
         );
-    }
-
-    #[test]
-    fn job_name_is_deterministic_safe_and_contains_uuid() {
-        let id = "550e8400-e29b-41d4-a716-446655440000";
-        let first = render_job_name(id);
-
-        assert_eq!(first, "render-550e8400-e29b-41d4-a716-446655440000");
-        assert_eq!(first, render_job_name(id));
-        assert!(first.len() <= 128);
-        assert!(first.chars().all(|character| {
-            character.is_ascii_alphanumeric()
-                || character == '-'
-                || character == '_'
-        }));
-    }
-
-    #[test]
-    fn job_name_sanitizes_and_limits_non_uuid_ids() {
-        let name =
-            render_job_name(&format!("id/with spaces/{}", "x".repeat(200)));
-
-        assert!(name.starts_with("render-id-with-spaces-"));
-        assert_eq!(name.len(), 128);
     }
 }
