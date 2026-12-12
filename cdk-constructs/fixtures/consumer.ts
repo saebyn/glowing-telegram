@@ -1,3 +1,4 @@
+import { checkYouTubeConnections } from './youtubeConnections';
 import { strict as assert } from 'node:assert';
 import {
   RenderPipeline, ServiceLambda, SERVICE_LAMBDA_CONTEXT, type ServiceLambdaDefaults,
@@ -80,6 +81,7 @@ const pipeline = new RenderPipeline(renderStack, 'Render', {
   outputBucket: new Bucket(renderStack, 'Output'),
   outputPrefix: 'renders/',
 });
+checkYouTubeConnections(app);
 const template = Template.fromStack(stack);
 template.resourceCountIs('AWS::Lambda::Function', 3);
 template.resourceCountIs('AWS::Logs::LogGroup', 3);

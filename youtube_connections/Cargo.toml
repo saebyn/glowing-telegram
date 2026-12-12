@@ -2,7 +2,7 @@
 name = "youtube_connections"
 version = "0.1.0"
 edition = "2024"
-description = "Tenant-scoped YouTube OAuth connection service"
+description = "Owner-scoped YouTube OAuth connection service"
 authors.workspace = true
 repository.workspace = true
 license.workspace = true

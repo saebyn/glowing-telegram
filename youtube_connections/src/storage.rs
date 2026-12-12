@@ -12,17 +12,21 @@ use crate::contracts::{ConnectionRecord, Fault, Result, now};
 
 #[derive(Clone)]
 pub struct Key {
-    pub tenant: String,
+    pub owner: String,
     pub kind: &'static str,
     pub id: Uuid,
 }
 
 impl Key {
-    pub fn new(tenant: &str, kind: &'static str, id: Uuid) -> Self {
-        Self { tenant: tenant.to_owned(), kind, id }
+    pub fn new(owner: &str, kind: &'static str, id: Uuid) -> Self {
+        Self {
+            owner: owner.to_owned(),
+            kind,
+            id,
+        }
     }
     fn pk(&self) -> String {
-        format!("TENANT#{}", self.tenant)
+        format!("OWNER#{}", self.owner)
     }
     fn sk(&self) -> String {
         format!("{}#{}", self.kind, self.id)
@@ -46,14 +50,34 @@ pub struct Stored<T> {
 // One production store; the interface allows deterministic local race tests.
 #[async_trait]
 pub trait Store: Send + Sync {
-    async fn get<T: DeserializeOwned + Send>(&self, key: &Key) -> Result<Option<Stored<T>>>;
+    async fn get<T: DeserializeOwned + Send>(
+        &self,
+        key: &Key,
+    ) -> Result<Option<Stored<T>>>;
     async fn put<T: Serialize + Sync>(
-        &self, key: &Key, data: &T, previous: Option<u64>, check_expiry: bool,
+        &self,
+        key: &Key,
+        data: &T,
+        previous: Option<u64>,
+        check_expiry: bool,
     ) -> Result<u64>;
-    async fn list(&self, tenant: &str, cursor: Option<Uuid>)
-        -> Result<(Vec<ConnectionRecord>, Option<Uuid>)>;
-    async fn encrypt(&self, key: &Key, purpose: &str, plaintext: &str) -> Result<String>;
-    async fn decrypt(&self, key: &Key, purpose: &str, ciphertext: &str) -> Result<String>;
+    async fn list(
+        &self,
+        owner: &str,
+        cursor: Option<Uuid>,
+    ) -> Result<(Vec<ConnectionRecord>, Option<Uuid>)>;
+    async fn encrypt(
+        &self,
+        key: &Key,
+        purpose: &str,
+        plaintext: &str,
+    ) -> Result<String>;
+    async fn decrypt(
+        &self,
+        key: &Key,
+        purpose: &str,
+        ciphertext: &str,
+    ) -> Result<String>;
 }
 
 pub struct AwsStore {
@@ -65,7 +89,7 @@ pub struct AwsStore {
 
 fn context(key: &Key, purpose: &str) -> HashMap<String, String> {
     HashMap::from([
-        ("tenantId".to_owned(), key.tenant.clone()),
+        ("ownerId".to_owned(), key.owner.clone()),
         ("recordId".to_owned(), key.id.to_string()),
         ("purpose".to_owned(), purpose.to_owned()),
         ("service".to_owned(), "youtube-connections".to_owned()),
@@ -74,29 +98,59 @@ fn context(key: &Key, purpose: &str) -> HashMap<String, String> {
 
 #[async_trait]
 impl Store for AwsStore {
-    async fn get<T: DeserializeOwned + Send>(&self, key: &Key) -> Result<Option<Stored<T>>> {
-        let output = self.db.get_item().table_name(&self.table_name)
-            .set_key(Some(key.attributes())).consistent_read(true)
-            .send().await.map_err(|_| Fault::ServiceUnavailable)?;
-        output.item.map(|item| from_item(item).map_err(|_| Fault::ServiceUnavailable)).transpose()
+    async fn get<T: DeserializeOwned + Send>(
+        &self,
+        key: &Key,
+    ) -> Result<Option<Stored<T>>> {
+        let output = self
+            .db
+            .get_item()
+            .table_name(&self.table_name)
+            .set_key(Some(key.attributes()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|_| Fault::ServiceUnavailable)?;
+        output
+            .item
+            .map(|item| from_item(item).map_err(|_| Fault::ServiceUnavailable))
+            .transpose()
     }
 
     async fn put<T: Serialize + Sync>(
-        &self, key: &Key, data: &T, previous: Option<u64>, check_expiry: bool,
+        &self,
+        key: &Key,
+        data: &T,
+        previous: Option<u64>,
+        check_expiry: bool,
     ) -> Result<u64> {
         let version = previous.unwrap_or(0) + 1;
         let mut item: HashMap<String, AttributeValue> = to_item(Stored {
-            write_version: version, data,
-        }).map_err(|_| Fault::ServiceUnavailable)?;
+            write_version: version,
+            data,
+        })
+        .map_err(|_| Fault::ServiceUnavailable)?;
         item.extend(key.attributes());
-        let mut request = self.db.put_item().table_name(&self.table_name).set_item(Some(item));
+        let mut request = self
+            .db
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(item));
         if let Some(old) = previous {
-            request = request.expression_attribute_names("#v", "writeVersion")
-                .expression_attribute_values(":old", AttributeValue::N(old.to_string()));
+            request = request
+                .expression_attribute_names("#v", "writeVersion")
+                .expression_attribute_values(
+                    ":old",
+                    AttributeValue::N(old.to_string()),
+                );
             if check_expiry {
-                request = request.condition_expression("#v = :old AND #expiry > :now")
+                request = request
+                    .condition_expression("#v = :old AND #expiry > :now")
                     .expression_attribute_names("#expiry", "expiresAt")
-                    .expression_attribute_values(":now", AttributeValue::N(now().to_string()));
+                    .expression_attribute_values(
+                        ":now",
+                        AttributeValue::N(now().to_string()),
+                    );
             } else {
                 request = request.condition_expression("#v = :old");
             }
@@ -104,7 +158,10 @@ impl Store for AwsStore {
             request = request.condition_expression("attribute_not_exists(pk)");
         }
         request.send().await.map_err(|error| {
-            if error.as_service_error().is_some_and(|e| e.is_conditional_check_failed_exception()) {
+            if error
+                .as_service_error()
+                .is_some_and(|e| e.is_conditional_check_failed_exception())
+            {
                 Fault::Conflict
             } else {
                 Fault::ServiceUnavailable
@@ -113,46 +170,106 @@ impl Store for AwsStore {
         Ok(version)
     }
 
-    async fn list(&self, tenant: &str, cursor: Option<Uuid>)
-        -> Result<(Vec<ConnectionRecord>, Option<Uuid>)> {
-        let response = self.db.query().table_name(&self.table_name)
-            .key_condition_expression("#pk = :pk AND begins_with(#sk, :prefix)")
-            .expression_attribute_names("#pk", "pk").expression_attribute_names("#sk", "sk")
-            .expression_attribute_values(":pk", AttributeValue::S(format!("TENANT#{tenant}")))
-            .expression_attribute_values(":prefix", AttributeValue::S("CONNECTION#".to_owned()))
-            .set_exclusive_start_key(cursor.map(|id| Key::new(tenant, "CONNECTION", id).attributes()))
-            .limit(50).consistent_read(true).send().await
+    async fn list(
+        &self,
+        owner: &str,
+        cursor: Option<Uuid>,
+    ) -> Result<(Vec<ConnectionRecord>, Option<Uuid>)> {
+        let response = self
+            .db
+            .query()
+            .table_name(&self.table_name)
+            .key_condition_expression(
+                "#pk = :pk AND begins_with(#sk, :prefix)",
+            )
+            .expression_attribute_names("#pk", "pk")
+            .expression_attribute_names("#sk", "sk")
+            .expression_attribute_values(
+                ":pk",
+                AttributeValue::S(format!("OWNER#{owner}")),
+            )
+            .expression_attribute_values(
+                ":prefix",
+                AttributeValue::S("CONNECTION#".to_owned()),
+            )
+            .set_exclusive_start_key(
+                cursor
+                    .map(|id| Key::new(owner, "CONNECTION", id).attributes()),
+            )
+            .limit(50)
+            .consistent_read(true)
+            .send()
+            .await
             .map_err(|_| Fault::ServiceUnavailable)?;
-        let records = response.items.unwrap_or_default().into_iter().map(|item| {
-            let stored: Stored<ConnectionRecord> = from_item(item).map_err(|_| Fault::ServiceUnavailable)?;
-            Ok(stored.data)
-        }).collect::<Result<Vec<_>>>()?;
-        let cursor = response.last_evaluated_key.as_ref().and_then(|key| key.get("sk"))
+        let records = response
+            .items
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                let stored: Stored<ConnectionRecord> =
+                    from_item(item).map_err(|_| Fault::ServiceUnavailable)?;
+                Ok(stored.data)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cursor = response
+            .last_evaluated_key
+            .as_ref()
+            .and_then(|key| key.get("sk"))
             .and_then(|attr| attr.as_s().ok())
             .and_then(|sk| sk.strip_prefix("CONNECTION#"))
             .and_then(|id| Uuid::parse_str(id).ok());
         Ok((records, cursor))
     }
 
-    async fn encrypt(&self, key: &Key, purpose: &str, plaintext: &str) -> Result<String> {
+    async fn encrypt(
+        &self,
+        key: &Key,
+        purpose: &str,
+        plaintext: &str,
+    ) -> Result<String> {
         if plaintext.len() > 4096 {
             return Err(Fault::CredentialTooLarge);
         }
-        let result = self.kms.encrypt().key_id(&self.key_id)
+        let result = self
+            .kms
+            .encrypt()
+            .key_id(&self.key_id)
             .plaintext(Blob::new(plaintext.as_bytes()))
             .set_encryption_context(Some(context(key, purpose)))
-            .send().await.map_err(|_| Fault::ServiceUnavailable)?;
-        result.ciphertext_blob().map(|blob| STANDARD.encode(blob.as_ref()))
+            .send()
+            .await
+            .map_err(|_| Fault::ServiceUnavailable)?;
+        result
+            .ciphertext_blob()
+            .map(|blob| STANDARD.encode(blob.as_ref()))
             .ok_or(Fault::ServiceUnavailable)
     }
 
-    async fn decrypt(&self, key: &Key, purpose: &str, ciphertext: &str) -> Result<String> {
-        let bytes = STANDARD.decode(ciphertext).map_err(|_| Fault::ServiceUnavailable)?;
-        let result = self.kms.decrypt().key_id(&self.key_id)
+    async fn decrypt(
+        &self,
+        key: &Key,
+        purpose: &str,
+        ciphertext: &str,
+    ) -> Result<String> {
+        let bytes = STANDARD
+            .decode(ciphertext)
+            .map_err(|_| Fault::ServiceUnavailable)?;
+        let result = self
+            .kms
+            .decrypt()
+            .key_id(&self.key_id)
             .ciphertext_blob(Blob::new(bytes))
             .set_encryption_context(Some(context(key, purpose)))
-            .send().await.map_err(|_| Fault::ServiceUnavailable)?;
-        String::from_utf8(result.plaintext().ok_or(Fault::ServiceUnavailable)?.as_ref().to_vec())
-            .map_err(|_| Fault::ServiceUnavailable)
+            .send()
+            .await
+            .map_err(|_| Fault::ServiceUnavailable)?;
+        String::from_utf8(
+            result
+                .plaintext()
+                .ok_or(Fault::ServiceUnavailable)?
+                .as_ref()
+                .to_vec(),
+        )
+        .map_err(|_| Fault::ServiceUnavailable)
     }
 }

@@ -27,7 +27,9 @@ test('the packed package can be type-checked and loaded by a standalone CDK app'
   }
 
   writeFileSync(join(consumerDir, 'package.json'), JSON.stringify({ private: true }));
-  copyFileSync(join(packageDir, 'fixtures', 'consumer.ts'), join(consumerDir, 'consumer.ts'));
+  for (const file of ['consumer.ts', 'youtubeConnections.ts']) {
+    copyFileSync(join(packageDir, 'fixtures', file), join(consumerDir, file));
+  }
   runNode([
     npmCli, 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline',
     join(consumerDir, filename),

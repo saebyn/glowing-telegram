@@ -1,22 +1,27 @@
 import * as cdk from 'aws-cdk-lib';
+import { strict as assert } from 'node:assert';
 import { Match, Template } from 'aws-cdk-lib/assertions';
-import * as events from 'aws-cdk-lib/aws-events';
+import { Repository } from 'aws-cdk-lib/aws-ecr';
+import { DockerImageCode } from 'aws-cdk-lib/aws-lambda';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import YouTubeConnections from '../lib/youtubeConnections';
+import {
+  YouTubeConnections, YOUTUBE_CONNECTION_EVENT_TYPES, type YouTubeConnectionsProps,
+} from '@saebyn/glowing-telegram-cdk-constructs';
 
-test('two independent instances provision isolated resources without public APIs', () => {
-  const stack = new cdk.Stack(new cdk.App(), 'Test');
+export function checkYouTubeConnections(app: cdk.App) {
+  const stack = new cdk.Stack(app, 'YouTubeConsumerStack');
   const secret = new secretsmanager.Secret(stack, 'Client');
-  const bus = new events.EventBus(stack, 'Bus');
+  const repo = Repository.fromRepositoryName(stack, 'Image', 'example/connections');
   const props = {
     oauthClientSecret: secret,
     redirectUri: 'https://host.example/callback',
-    eventBus: bus,
-    tagOrDigest: 'test-tag',
-  };
+    image: DockerImageCode.fromEcr(repo, { tagOrDigest: 'v1' }),
+  } satisfies YouTubeConnectionsProps;
   const first = new YouTubeConnections(stack, 'First', props);
-  new YouTubeConnections(stack, 'Second', props);
+  const second = new YouTubeConnections(stack, 'Second', props);
+  assert.notEqual(first.eventSource, second.eventSource);
+  assert.deepEqual(YOUTUBE_CONNECTION_EVENT_TYPES, ['YouTubeConnectionChanged']);
 
   const host = new iam.Role(stack, 'Host', {
     assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
@@ -24,10 +29,12 @@ test('two independent instances provision isolated resources without public APIs
   const worker = new iam.Role(stack, 'Worker', {
     assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
   });
-  first.grantManageConnections(host);
-  first.grantUseConnection(worker);
+  first.management.grantInvoke(host);
+  first.credentials.grantInvoke(worker);
 
   const template = Template.fromStack(stack);
+  template.resourceCountIs('AWS::Events::EventBus', 2);
+  template.resourceCountIs('AWS::CloudWatch::Alarm', 2);
   template.resourceCountIs('AWS::DynamoDB::Table', 2);
   template.resourceCountIs('AWS::KMS::Key', 2);
   template.resourceCountIs('AWS::Lambda::Function', 6);
@@ -54,10 +61,16 @@ test('two independent instances provision isolated resources without public APIs
     FunctionName: Match.absent(),
     Environment: { Variables: Match.objectLike({ SERVICE_ROLE: 'credentials' }) },
   });
-  template.hasResourceProperties('AWS::Lambda::Function', {
-    PackageType: 'Image',
-    Environment: { Variables: { EVENT_BUS_NAME: Match.anyValue(), SERVICE_ROLE: 'events' } },
-  });
+  for (const instance of [first, second]) {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      PackageType: 'Image',
+      Environment: { Variables: Match.objectEquals({
+        EVENT_BUS: stack.resolve(instance.eventBus.eventBusName),
+        EVENT_SOURCE: instance.eventSource,
+        SERVICE_ROLE: 'events',
+      }) },
+    });
+  }
   template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
     StartingPosition: 'TRIM_HORIZON',
     FunctionResponseTypes: ['ReportBatchItemFailures'],
@@ -68,7 +81,8 @@ test('two independent instances provision isolated resources without public APIs
     Threshold: 1,
   });
 
-  expect(JSON.stringify(template.toJSON())).toContain('glowing-telegram/youtube-connections:test-tag');
+  assert.match(JSON.stringify(template.toJSON()), /example\/connections:v1/);
+  assert.doesNotMatch(JSON.stringify(template.toJSON()), /glowing-telegram|DATABASE_|rds-db:connect/);
 
   const policies = Object.values(template.findResources('AWS::IAM::Policy'));
   const grantsFor = (role: iam.Role) => {
@@ -79,16 +93,12 @@ test('two independent instances provision isolated resources without public APIs
       ))
       .flatMap((policy: any) => policy.Properties.PolicyDocument.Statement);
   };
-  const managementArn = stack.resolve(first.managementFunction.functionArn);
-  const credentialsArn = stack.resolve(first.credentialsFunction.functionArn);
-  const hostGrants = grantsFor(host);
-  const workerGrants = grantsFor(worker);
-  expect(hostGrants).toHaveLength(1);
-  expect(workerGrants).toHaveLength(1);
-  expect(hostGrants[0].Action).toBe('lambda:InvokeFunction');
-  expect(workerGrants[0].Action).toBe('lambda:InvokeFunction');
-  expect(hostGrants[0].Resource).toContainEqual(managementArn);
-  expect(hostGrants[0].Resource).not.toContainEqual(credentialsArn);
-  expect(workerGrants[0].Resource).toContainEqual(credentialsArn);
-  expect(workerGrants[0].Resource).not.toContainEqual(managementArn);
-});
+  for (const [role, target] of [[host, first.management], [worker, first.credentials]] as const) {
+    const grants = grantsFor(role);
+    assert.equal(grants.length, 1);
+    assert.equal(grants[0].Action, 'lambda:InvokeFunction');
+    assert.deepEqual(grants[0].Resource, stack.resolve([
+      target.functionArn, `${target.functionArn}:*`,
+    ]));
+  }
+}

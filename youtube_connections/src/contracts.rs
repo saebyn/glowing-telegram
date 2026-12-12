@@ -6,7 +6,6 @@ use uuid::Uuid;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Fault {
     InvalidRequest,
-    InvalidOperation,
     ConnectionNotFound,
     ConnectionDisconnected,
     ReauthorizationRequired,
@@ -29,23 +28,46 @@ pub type Result<T> = std::result::Result<T, Fault>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request<T> {
-    pub tenant_id: String,
+    pub owner_id: String,
     #[serde(flatten)]
     pub operation: T,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Management {
-    BeginAuthorization { connection_id: Option<Uuid> },
-    CompleteAuthorization { attempt_id: Uuid, state: String, code: String },
-    GetConnection { connection_id: Uuid },
-    ListConnections { cursor: Option<Uuid> },
-    DisconnectConnection { connection_id: Uuid },
+    BeginAuthorization {
+        connection_id: Option<Uuid>,
+    },
+    CompleteAuthorization {
+        attempt_id: Uuid,
+        state: String,
+        code: String,
+    },
+    CheckConnection {
+        connection_id: Uuid,
+    },
+    GetConnection {
+        connection_id: Uuid,
+    },
+    ListConnections {
+        cursor: Option<Uuid>,
+    },
+    DisconnectConnection {
+        connection_id: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "operation",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Credentials {
     GetAccessToken {
         connection_id: Uuid,
@@ -66,7 +88,7 @@ pub enum Status {
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub id: Uuid,
-    pub tenant_id: String,
+    pub owner_id: String,
     pub channel_id: String,
     pub channel_title: String,
     pub status: Status,
@@ -157,9 +179,12 @@ pub fn timestamp(epoch: i64) -> String {
         .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-pub fn validate_tenant(value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 128
-        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+pub fn validate_owner(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(Fault::InvalidRequest);
     }
