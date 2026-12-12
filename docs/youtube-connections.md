@@ -164,7 +164,7 @@ npm run build
 npm test
 ```
 
-The Rust tests use local fakes for AWS and Google. the CDK test synthesizes
+The Rust tests use local fakes for AWS and Google. The CDK test synthesizes
 two instances and checks resource and invocation isolation. Before production
 use, validate real KMS context binding, DynamoDB conditional writes and stream
 delivery in a non-production deployment, with an authorized test Google

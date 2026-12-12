@@ -427,3 +427,26 @@ async fn different_connections_and_refresh_leases_are_independent() {
         }
     }
 }
+
+#[tokio::test]
+async fn dynamodb_round_trip_matches_stream_types_and_conditional_keys() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use serde_dynamo::aws_sdk_dynamodb_1::{from_item, to_item};
+
+    let service = service();
+    let key = connect(&service).await;
+    let mut item: HashMap<String, AttributeValue> =
+        to_item(record(&service, &key).await).unwrap();
+    assert_eq!(item["ownerId"], AttributeValue::S(key.owner.clone()));
+    assert_eq!(item["id"], AttributeValue::S(key.id.to_string()));
+    assert_eq!(item["writeVersion"], AttributeValue::N("1".into()));
+    assert_eq!(item["revision"], AttributeValue::N("1".into()));
+    assert_eq!(item["status"], AttributeValue::S("connected".into()));
+    item.insert(
+        "sk".into(),
+        AttributeValue::S(format!("CONNECTION#{}", key.id)),
+    );
+    let decoded: Stored<ConnectionRecord> = from_item(item).unwrap();
+    assert_eq!(decoded.data.public.id, key.id);
+    assert!(decoded.data.refresh_token.is_some());
+}
