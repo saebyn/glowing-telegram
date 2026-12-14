@@ -1,165 +1,129 @@
 import json
 import os
+from datetime import datetime, timezone
+
 import boto3
-from datetime import datetime, timedelta, timezone
-import urllib.request
-import urllib.parse
+from botocore.exceptions import BotoCoreError, ClientError
 
 
-def check_youtube_auth_valid(user_id):
-    """Check if user has valid YouTube refresh token by testing it against Google OAuth."""
-    try:
-        secrets_client = boto3.client('secretsmanager')
-        
-        # Get YouTube app credentials
-        youtube_secret_arn = os.environ['YOUTUBE_SECRET_ARN']
-        app_secret_response = secrets_client.get_secret_value(SecretId=youtube_secret_arn)
-        app_credentials = json.loads(app_secret_response['SecretString'])
-        
-        client_id = app_credentials.get('client_id')
-        client_secret = app_credentials.get('client_secret')
-        
-        if not client_id or not client_secret:
-            print(f"YouTube app credentials missing for user {user_id}")
-            return False
-        
-        # Get user's YouTube session secret
-        user_secret_path = f"{os.environ['USER_SECRET_PATH']}/{user_id}"
-        response = secrets_client.get_secret_value(SecretId=user_secret_path)
-        
-        # Parse the secret
-        secret_data = json.loads(response['SecretString'])
-        
-        # Check if we have refresh token
-        refresh_token = secret_data.get('refresh_token')
-        
-        if not refresh_token:
-            return False
-        
-        # Test the refresh token by actually using it to get an access token
-        token_data = urllib.parse.urlencode({
-            'client_id': client_id,
-            'client_secret': client_secret,
-            'refresh_token': refresh_token,
-            'grant_type': 'refresh_token'
-        }).encode('utf-8')
-        
-        req = urllib.request.Request(
-            'https://oauth2.googleapis.com/token',
-            data=token_data,
-            headers={'Content-Type': 'application/x-www-form-urlencoded'}
-        )
-        
-        try:
-            with urllib.request.urlopen(req) as response:
-                if response.status == 200:
-                    # Successfully refreshed token, refresh token is valid
-                    return True
-                else:
-                    print(f"Token refresh failed with status {response.status} for user {user_id}")
-                    return False
-        except urllib.error.HTTPError as e:
-            print(f"Token refresh failed with HTTP error {e.code} for user {user_id}")
-            return False
-        
-    except Exception as e:
-        print(f"YouTube auth check failed for user {user_id}: {str(e)}")
-        return False
+class ConnectionFailure(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def manage(client, owner, operation, **params):
+    response = client.invoke(
+        FunctionName=os.environ["YOUTUBE_MANAGEMENT_FUNCTION"],
+        InvocationType="RequestResponse",
+        Payload=json.dumps({"operation": operation, "ownerId": owner, **params}).encode(),
+    )
+    if response.get("FunctionError"):
+        raise ConnectionFailure("SERVICE_UNAVAILABLE")
+    body = json.load(response["Payload"])
+    if body.get("ok") is not True:
+        raise ConnectionFailure(body.get("error", {}).get("code"))
+    return body["result"]
+
+
+def upload_target(client, owner):
+    # GT supports one channel per user. Never guess which of several to use.
+    page = manage(client, owner, "listConnections")
+    rows = page["connections"]
+    if page.get("cursor") or len(rows) > 1:
+        raise ConnectionFailure("MULTIPLE_CONNECTIONS")
+    if not rows or rows[0]["status"] != "connected":
+        raise ConnectionFailure("REAUTHORIZATION_REQUIRED")
+    connection = rows[0]
+    if connection["ownerId"] != owner:
+        raise ConnectionFailure("CONNECTION_NOT_FOUND")
+    result = manage(client, owner, "checkConnection", connectionId=connection["id"])
+    if result["channelId"] != connection["channelId"] or result["revision"] != connection["revision"]:
+        raise ConnectionFailure("CONFLICT")
+    return connection["id"], connection["channelId"]
+
+
+def admission(episode, owner, connection, channel, now):
+    # Pin the target in the same write that makes the job visible to the queue.
+    # A resumable session is valid only for the connection that created it.
+    return {"Update": {
+        "TableName": os.environ["EPISODES_TABLE_NAME"],
+        "Key": {"id": {"S": episode}},
+        "ConditionExpression": (
+            "attribute_exists(id) AND (attribute_not_exists(user_id) OR user_id = :owner) "
+            "AND (attribute_not_exists(upload_status) OR "
+            "(upload_status <> :ready AND upload_status <> :throttled)) "
+            "AND (attribute_not_exists(youtube_upload_url) OR "
+            "(youtube_connection_id = :connection AND youtube_channel_id = :channel))"
+        ),
+        "UpdateExpression": (
+            "SET user_id = :owner, youtube_connection_id = :connection, "
+            "youtube_channel_id = :channel, upload_status = :ready, "
+            "updated_at = :now, upload_queue_timestamp = :now REMOVE error_message"
+        ),
+        "ExpressionAttributeValues": {
+            ":owner": {"S": owner}, ":connection": {"S": connection},
+            ":channel": {"S": channel}, ":now": {"S": now},
+            ":ready": {"S": os.environ["UPLOAD_READY_TO_UPLOAD"]},
+            ":throttled": {"S": "THROTTLED"},
+        },
+    }}
+
+
+def error(status, message):
+    return {"statusCode": status, "body": json.dumps({"error": message})}
 
 
 def handler(event, context):
-    # Resource setup
-    dynamodb = boto3.resource('dynamodb')
-    sfn = boto3.client('stepfunctions')
-    events = boto3.client('events')
-    table = dynamodb.Table(os.environ['EPISODES_TABLE_NAME'])
-    now = datetime.now(timezone.utc).isoformat()
-
-    # Parse the event
     try:
-        claims = event['requestContext']['authorizer']['jwt']['claims']
-        user_id = claims['sub']
+        owner = event["requestContext"]["authorizer"]["jwt"]["claims"]["sub"]
+        if not isinstance(owner, str) or not owner:
+            return error(401, "Unauthorized")
     except (KeyError, TypeError):
-        return {
-            'statusCode': 401,
-            'body': 'Unauthorized',
-        }
+        return error(401, "Unauthorized")
 
     try:
-        request_body = json.loads(event['body'])
-        episode_ids = request_body.get('episode_ids', [])
-    except (KeyError, json.JSONDecodeError):
-        return {
-            'statusCode': 400,
-            'body': 'Invalid request format',
-        }
+        ids = json.loads(event["body"])["episode_ids"]
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return error(400, "Invalid request")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+            or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids)):
+        return error(400, "Supply 1 to 100 distinct episode IDs")
 
-    # Validate the input
-    if not episode_ids:
-        return {
-            'statusCode': 400,
-            'body': 'No episode IDs provided',
-        }
-    if not all(isinstance(episode_id, str) for episode_id in episode_ids):
-        return {
-            'statusCode': 400,
-            'body': 'Invalid episode IDs provided',
-        }
-    if not user_id:
-        return {
-            'statusCode': 401,
-            'body': 'Unauthorized',
-        }
+    try:
+        connection, channel = upload_target(boto3.client("lambda"), owner)
+    except ConnectionFailure as failure:
+        if failure.code in {"CONNECTION_DISCONNECTED", "CONNECTION_NOT_FOUND",
+                            "REAUTHORIZATION_REQUIRED", "INSUFFICIENT_SCOPES"}:
+            return error(403, "Reconnect YouTube in your profile before uploading")
+        if failure.code in {"CONFLICT", "MULTIPLE_CONNECTIONS"}:
+            return error(409, "Check your YouTube connection before uploading")
+        return error(503, "Could not verify YouTube access. Try again later.")
+    except (KeyError, TypeError, ValueError, BotoCoreError, ClientError):
+        return error(503, "YouTube connection service unavailable")
 
-    # Check YouTube authentication before queuing episodes
-    if not check_youtube_auth_valid(user_id):
-        return {
-            'statusCode': 403,
-            'body': json.dumps({
-                'error': 'YouTube authentication required',
-                'message': 'Please authorize YouTube access before queuing episodes for upload.'
-            }),
-        }
+    db = boto3.client("dynamodb")
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        db.transact_write_items(TransactItems=[
+            admission(i, owner, connection, channel, now) for i in ids
+        ])
+    except db.exceptions.TransactionCanceledException:
+        return error(409, "Unable to queue these episodes. Check their owner and upload status.")
 
-    # Update the records
-    for episode_id in episode_ids:
-        table.update_item(
-            Key={'id': episode_id},
-            UpdateExpression='SET #userId = :userId, #uploadStatus = :uploadStatus, #updatedAt = :now, #uploadQueueTimestamp = :now',
-            ExpressionAttributeNames={'#userId': 'user_id', '#uploadStatus': 'upload_status', '#updatedAt': 'updated_at', '#uploadQueueTimestamp': 'upload_queue_timestamp'},
-            ExpressionAttributeValues={':userId': user_id, ':uploadStatus': os.environ['UPLOAD_READY_TO_UPLOAD'], ':now': now},
-        )
+    events = boto3.client("events")
+    for offset in range(0, len(ids), 10):
+        events.put_events(Entries=[{
+            "Source": "glowing-telegram.youtube-uploader",
+            "DetailType": "EpisodeUploadStatus",
+            "Detail": json.dumps({"status": "PENDING", "episodeId": i, "userId": owner}),
+            "EventBusName": os.environ["EVENT_BUS_NAME"],
+        } for i in ids[offset:offset + 10]])
 
-    # Send events
-    events.put_events(
-        Entries=[
-            {
-                'Source': 'glowing-telegram.youtube-uploader',
-                'DetailType': 'EpisodeUploadStatus',
-                'Detail': json.dumps({
-                    'status': 'PENDING',
-                    'episodeId': episode_id,
-                    'userId': user_id,
-                }),
-                'EventBusName': os.environ['EVENT_BUS_NAME'],
-            }
-            for episode_id in episode_ids
-        ]
-    )
-
-    # Check if the step function is already running
-    response = sfn.list_executions(
-        stateMachineArn=os.environ['STEPFUNCTION_ARN'],
-        statusFilter='RUNNING'
-    )
-    if not response['executions']:
-        # Start the step function execution if it's not running
-        sfn.start_execution(
-            stateMachineArn=os.environ['STEPFUNCTION_ARN'],
-            input='{}'
-        )
-
+    sfn = boto3.client("stepfunctions")
+    arn = os.environ["STEPFUNCTION_ARN"]
+    if not sfn.list_executions(stateMachineArn=arn, statusFilter="RUNNING")["executions"]:
+        sfn.start_execution(stateMachineArn=arn, input="{}")
     return {
-        'statusCode': 200,
-        'body': '',
+        "statusCode": 200,
+        "body": json.dumps({"message": "Queued for upload", "queued_count": len(ids)}),
     }

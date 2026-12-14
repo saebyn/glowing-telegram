@@ -1,4 +1,5 @@
-use gt_secrets::UserSecretPathProvider;
+mod credentials;
+use credentials::Target;
 use serde::Deserialize;
 use types::Episode;
 use youtube::UploadStatus;
@@ -10,8 +11,7 @@ pub struct Config {
     pub episode_render_bucket: String,
     pub episode_table_name: String,
 
-    pub user_secret_path: UserSecretPathProvider,
-    pub youtube_secret_arn: String,
+    pub youtube_credentials_function: String,
 
     pub max_retry_seconds: u64,
     pub user_agent: String,
@@ -22,7 +22,7 @@ pub struct AppContext {
     pub config: Config,
     pub dynamodb_client: aws_sdk_dynamodb::Client,
     pub s3_client: aws_sdk_s3::Client,
-    pub secrets_manager_client: aws_sdk_secretsmanager::Client,
+    pub lambda_client: aws_sdk_lambda::Client,
     pub reqwest_client: reqwest::Client,
 }
 
@@ -30,11 +30,11 @@ impl gt_app::ContextProvider<Config> for AppContext {
     async fn new(config: Config, aws_config: aws_config::SdkConfig) -> Self {
         let dynamodb_client = aws_sdk_dynamodb::Client::new(&aws_config);
         let s3_client = aws_sdk_s3::Client::new(&aws_config);
-        let secrets_manager_client =
-            aws_sdk_secretsmanager::Client::new(&aws_config);
+        let lambda_client = aws_sdk_lambda::Client::new(&aws_config);
 
         let reqwest_client = reqwest::Client::builder()
             .user_agent(&config.user_agent)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
 
@@ -42,7 +42,7 @@ impl gt_app::ContextProvider<Config> for AppContext {
             config,
             dynamodb_client,
             s3_client,
-            secrets_manager_client,
+            lambda_client,
             reqwest_client,
         }
     }
@@ -56,7 +56,7 @@ impl gt_app::ContextProvider<Config> for AppContext {
  *   - title
  *   - description
  *   - upload_attempts
- *   - user_id
+ *   - user_id, youtube_connection_id, youtube_channel_id
  *   - tags
  *   - render_uri
  *
@@ -96,28 +96,34 @@ async fn upload_video(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // get the episode record
     tracing::info!("Getting episode record: {}", record_id);
-    let episode: Episode = get_episode_record(context, record_id).await?;
-
-    let user_id = episode.user_id.as_ref().ok_or("User ID not found")?;
+    let episode = get_episode_record(context, record_id).await?;
+    let target = match Target::from_episode(&episode) {
+        Ok(target) => target,
+        Err(message) => {
+            return update_episode_record_with_error(
+                context, record_id, message,
+            )
+            .await;
+        }
+    };
 
     // download the video file from S3
     tracing::info!("Downloading video file: {:?}", episode.render_uri);
     let mut video_file: tokio::fs::File =
         download_video_file(context, &episode).await?;
 
-    // get the user's YouTube session secret
-    let access_token_path =
-        context.config.user_secret_path.secret_path(user_id);
-    let access_token = youtube::get_access_token(
-        &context.secrets_manager_client,
-        &context.config.youtube_secret_arn,
-        &access_token_path,
-    )
-    .await?;
+    let mut access_token = match target.token(context).await {
+        Ok(token) => token,
+        Err(message) => {
+            return update_episode_record_with_error(
+                context, record_id, message,
+            )
+            .await;
+        }
+    };
 
-    let upload_url = if episode.youtube_upload_url.is_some() {
-        tracing::info!("Using existing upload URL");
-        episode.youtube_upload_url.as_ref().unwrap().to_string()
+    let upload_url = if let Some(url) = &episode.youtube_upload_url {
+        url.clone()
     } else {
         // create the target video upload URL
         tracing::info!("Creating upload URL");
@@ -129,6 +135,15 @@ async fn upload_video(
         )
         .await?
     };
+
+    if !youtube::is_upload_url(&upload_url) {
+        return update_episode_record_with_error(
+            context,
+            record_id,
+            "Invalid YouTube upload session",
+        )
+        .await;
+    }
 
     // upload the video to YouTube
     tracing::info!("Uploading video to YouTube");
@@ -168,6 +183,16 @@ async fn upload_video(
                     ))
                     .await;
 
+                    // A disconnect or grant expiry during backoff must take effect.
+                    access_token = match target.token(context).await {
+                        Ok(token) => token,
+                        Err(message) => {
+                            return update_episode_record_with_error(
+                                context, record_id, message,
+                            )
+                            .await;
+                        }
+                    };
                     attempts += 1;
 
                     continue;
@@ -187,7 +212,12 @@ async fn upload_video(
             UploadStatus::PermanentFailure => {
                 tracing::error!("Permanent failure");
                 // if there was a permanent failure, update the episode record with the error message
-                update_episode_record_with_error(context, record_id).await?;
+                update_episode_record_with_error(
+                    context,
+                    record_id,
+                    "YouTube upload failed",
+                )
+                .await?;
             }
         }
         break;
@@ -203,20 +233,16 @@ async fn get_episode_record(
     let query = context
         .dynamodb_client
         .get_item()
+        .consistent_read(true)
         .table_name(&context.config.episode_table_name)
         .key(
             "id",
             aws_sdk_dynamodb::types::AttributeValue::S(record_id.to_string()),
         );
 
-    let episode: Episode = query
-        .send()
-        .await?
-        .item
-        .ok_or("Record not found")?
-        .try_into()?;
+    let item = query.send().await?.item.ok_or("Record not found")?;
 
-    Ok(episode)
+    Ok(item.try_into()?)
 }
 
 async fn download_video_file(
@@ -262,7 +288,7 @@ async fn update_episode_record_success(
             aws_sdk_dynamodb::types::AttributeValue::S(record_id.to_string()),
         )
         .update_expression(
-            "SET youtube_video_id = :video_id, upload_status = :status",
+            "SET youtube_video_id = :video_id, upload_status = :status REMOVE youtube_upload_url, upload_resume_at_byte",
         )
         .expression_attribute_values(
             ":video_id",
@@ -327,6 +353,7 @@ async fn update_episode_record_with_retry_after(
 async fn update_episode_record_with_error(
     context: &AppContext,
     record_id: &str,
+    message: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let update = context
         .dynamodb_client
@@ -339,6 +366,7 @@ async fn update_episode_record_with_error(
         .update_expression(
             "SET upload_status = :status, upload_attempts = :attempts, error_message = :error_message",
         )
+        .expression_attribute_values(":error_message", aws_sdk_dynamodb::types::AttributeValue::S(message.to_owned()))
         .expression_attribute_values(
             ":status",
             aws_sdk_dynamodb::types::AttributeValue::S("FAILED".to_string()),

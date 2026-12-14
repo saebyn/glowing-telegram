@@ -1,54 +1,28 @@
-use aws_sdk_secretsmanager::client::Client as SecretsManagerClient;
-use gt_secrets::UserSecretPathProvider;
+use aws_sdk_dynamodb::Client as Dynamo;
+use aws_sdk_lambda::Client as Lambda;
 use serde::Deserialize;
-use std::sync::Arc;
-use types::utils::YouTubeCredentials;
 
-#[derive(Debug, Deserialize, Clone)]
-#[allow(clippy::struct_field_names)]
+#[derive(Deserialize)]
 pub struct Config {
-    pub youtube_secret_arn: String,
-
-    pub user_secret_path: UserSecretPathProvider,
+    pub youtube_management_function: String,
+    pub youtube_attempts_table: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppContext {
-    pub secrets_manager: Arc<SecretsManagerClient>,
-    pub youtube_credentials: YouTubeCredentials,
-    pub config: Config,
+    pub management: String,
+    pub attempts: String,
+    pub db: Dynamo,
+    pub lambda: Lambda,
 }
 
 impl gt_app::ContextProvider<Config> for AppContext {
-    async fn new(config: Config, aws_config: aws_config::SdkConfig) -> Self {
-        let secrets_manager = SecretsManagerClient::new(&aws_config);
-
-        let youtube_credentials = match secrets_manager
-            .get_secret_value()
-            .secret_id(&config.youtube_secret_arn)
-            .send()
-            .await
-        {
-            Ok(secret) => match serde_json::from_str::<YouTubeCredentials>(
-                secret.secret_string.as_deref().unwrap_or("{}"),
-            ) {
-                Ok(credentials) => credentials,
-                Err(e) => {
-                    tracing::error!("failed to parse YouTube secret: {:?}", e);
-                    panic!("failed to parse YouTube secret");
-                }
-            },
-            Err(e) => {
-                tracing::error!("failed to get YouTube secret: {:?}", e);
-                panic!("failed to get YouTube secret");
-            }
-        };
-
-        // Create a shared state to pass to the handler
+    async fn new(config: Config, aws: aws_config::SdkConfig) -> Self {
         Self {
-            secrets_manager: Arc::new(secrets_manager),
-            youtube_credentials,
-            config,
+            management: config.youtube_management_function,
+            attempts: config.youtube_attempts_table,
+            db: Dynamo::new(&aws),
+            lambda: Lambda::new(&aws),
         }
     }
 }

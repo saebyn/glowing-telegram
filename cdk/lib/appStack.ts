@@ -1,5 +1,8 @@
 import * as cdk from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
+import { YouTubeConnections } from '@saebyn/glowing-telegram-cdk-constructs';
+import { Repository } from 'aws-cdk-lib/aws-ecr';
+import { DockerImageCode } from 'aws-cdk-lib/aws-lambda';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 
@@ -27,7 +30,6 @@ interface AppStackProps extends cdk.StackProps {
   environmentName: string;
 }
 
-const YOUTUBE_USER_SECRET_BASE_PATH = 'gt/youtube/user';
 const TWITCH_USER_SECRET_BASE_PATH = 'gt/twitch/user';
 
 export default class AppStack extends cdk.Stack {
@@ -165,13 +167,22 @@ export default class AppStack extends cdk.Stack {
       tagOrDigest,
     });
 
+    const youtube = new YouTubeConnections(this, 'YouTubeConnections', {
+      image: DockerImageCode.fromEcr(
+        Repository.fromRepositoryName(this, 'YouTubeImage', 'glowing-telegram/youtube-connections'),
+        { tagOrDigest: tagOrDigest ?? 'latest' },
+      ),
+      oauthClientSecret: youtubeAppSecret,
+      redirectUri: `https://${domainName}/youtube/callback`,
+    });
+
     const youtubeUploader = new YoutubeUploader(this, 'YoutubeUploader', {
       episodeTable: dataStore.episodesTable,
       jobQueue: batchEnvironment.cpuJobQueue,
       mediaOutputBucket: dataStore.outputBucket,
       eventBus: EventBus.fromEventBusName(this, 'EventBus', 'default'),
-      youtubeAppSecret,
-      youtubeUserSecretBasePath: YOUTUBE_USER_SECRET_BASE_PATH,
+      management: youtube.management,
+      credentials: youtube.credentials,
       taskMonitoring,
       tagOrDigest,
     });
@@ -206,8 +217,7 @@ export default class AppStack extends cdk.Stack {
       userPoolClients: [userManagement.userPoolClient],
       openaiSecret,
 
-      youtubeAppSecret,
-      youtubeUserSecretBasePath: YOUTUBE_USER_SECRET_BASE_PATH,
+      youtubeManagement: youtube.management,
       twitchUserSecretBasePath: TWITCH_USER_SECRET_BASE_PATH,
 
       videoMetadataTable: dataStore.videoMetadataTable,
