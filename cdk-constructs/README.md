@@ -89,6 +89,23 @@ has `reason`. Batch terminal events drive completion and failure, including
 failures that prevent the worker from starting. Consumers must tolerate
 duplicate and out-of-order delivery.
 
+## YouTubeConnections
+
+`YouTubeConnections` manages offline Google OAuth grants for one or more
+YouTube channels per opaque owner ID. Supply `image` (a compatible
+`lambda.DockerImageCode`), `oauthClientSecret` (an `ISecret` with JSON
+`client_id` and `client_secret`) and a registered `redirectUri`. The Rust
+image is built separately. Each instance owns a retained DynamoDB table and
+KMS key, a stream publisher, a dedicated event bus, `failureQueue` and
+`failureAlarm`.
+
+Grant the authenticated host API invoke access to `management` and give
+trusted workers access to `credentials` for short-lived tokens. Both are
+synchronous Lambda functions. The host must resolve the owner and bind the
+OAuth attempt to the initiating session. Subscribe on `eventBus` with
+`eventSource`, `YOUTUBE_CONNECTION_EVENT_TYPES` and `detail.version` 1.
+See the [invocation and event contracts](https://github.com/saebyn/glowing-telegram/blob/main/docs/youtube-connections.md).
+
 ## What belongs here
 
 - **Reusable infrastructure behavior:** a construct should own a meaningful

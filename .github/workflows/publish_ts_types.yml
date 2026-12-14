@@ -1,8 +1,11 @@
-name: "Publish TypeScript types to npm"
+name: Publish TypeScript types and CDK constructs to npm
 
 on:
-  release: 
+  release:
     types: ["published"]
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
 
 jobs:
   publish_ts_types:
@@ -34,8 +37,7 @@ jobs:
         id: update_version
         run: |
           # Extract version from release tag (remove 'v' prefix if present)
-          RELEASE_VERSION="${{ github.event.release.tag_name }}"
-          VERSION=${RELEASE_VERSION#v}
+          VERSION=${RELEASE_TAG#v}
           
           # Validate version format (strict semver check)
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?(\+[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ ]]; then
@@ -43,7 +45,7 @@ jobs:
             exit 1
           fi
           
-          echo "Updating package.json version from release tag: $RELEASE_VERSION -> $VERSION"
+          echo "Updating package.json version from release tag: $RELEASE_TAG -> $VERSION"
           
           # Get current version
           CURRENT_VERSION=$(node -p "require('./package.json').version")
@@ -136,3 +138,84 @@ jobs:
         if: steps.check_changes.outputs.has_changes == 'false'
         run: |
           echo "Skipping npm publish - no changes detected in TypeScript types since last published version"
+
+  publish_cdk_constructs:
+    if: github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: cdk-constructs
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Check for a new stable release
+        id: release
+        run: |
+          version=${RELEASE_TAG#v}
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$version" == 0.0.0 ]]; then
+            echo "Skipping CDK publication for non-stable tag $RELEASE_TAG"
+            exit 0
+          fi
+
+          package=$(node -p "require('./package.json').name")
+          metadata="$RUNNER_TEMP/registry.json"
+          if npm view "$package" version versions --json > "$metadata"; then
+            latest=$(jq -er '.version' "$metadata")
+            if jq -e --arg v "$version" '.versions | index($v) != null' "$metadata" >/dev/null ||
+                ! printf '%s\n' "$latest" "$version" | sort -V -C; then
+              echo "Skipping existing or older version $version (latest is $latest)"
+              exit 0
+            fi
+            echo "previous=$package@$latest" >> "$GITHUB_OUTPUT"
+          else
+            # Only a missing package is a first publication. Fail on registry errors.
+            jq -e '.error.code == "E404"' "$metadata" >/dev/null
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Test and compare the packed library
+        if: steps.release.outputs.version != ''
+        id: package
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PREVIOUS: ${{ steps.release.outputs.previous }}
+        run: |
+          npm ci
+          npm version --no-git-tag-version "$VERSION"
+          npm test
+          candidate=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+
+          if [[ -n "$PREVIOUS" ]]; then
+            published=$(npm pack "$PREVIOUS" --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+            cd "$RUNNER_TEMP"
+            # Compare what consumers install, ignoring only the release number.
+            for archive in "$candidate" "$published"; do
+              mkdir "$archive.dir"
+              tar -xzf "$archive" -C "$archive.dir" --strip-components=1
+              jq -S 'del(.version)' "$archive.dir/package.json" > manifest.json
+              mv manifest.json "$archive.dir/package.json"
+            done
+            if diff -qr "$published.dir" "$candidate.dir"; then
+              echo "Skipping unchanged CDK package"
+              exit 0
+            else
+              [[ $? == 1 ]] || exit 1
+            fi
+          fi
+          echo "tarball=$RUNNER_TEMP/$candidate" >> "$GITHUB_OUTPUT"
+
+      - name: Publish CDK constructs with npm trusted publishing
+        if: steps.package.outputs.tarball != ''
+        env:
+          TARBALL: ${{ steps.package.outputs.tarball }}
+        run: npm publish "$TARBALL" --access public --provenance
