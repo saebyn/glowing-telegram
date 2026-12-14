@@ -22,7 +22,7 @@
   "dependencies": {
     "@saebyn/glowing-telegram-cdk-constructs": "file:../cdk-constructs",
     "@aws-cdk/aws-lambda-python-alpha": "2.271.0-alpha.0",
-    "aws-cdk-lib": "2.271.0",
+    "aws-cdk-lib": "2.279.0",
     "constructs": "^10.8.1"
   }
 }
