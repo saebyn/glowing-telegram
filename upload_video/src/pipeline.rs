@@ -1,5 +1,5 @@
 //! Manifest-driven entry point for `YouTubeUploadPipeline`. No episode store.
-use std::{env, time::Duration};
+use std::time::Duration;
 
 use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,34 @@ use crate::{
     credentials::{CredentialError, Target},
     youtube::{self, UploadStatus, YouTubeError},
 };
+
+#[derive(Deserialize)]
+struct PipelineConfig {
+    aws_batch_job_id: String,
+    staging_bucket: String,
+    input_bucket: String,
+    input_prefix: String,
+    youtube_credentials_function: String,
+}
+
+struct PipelineContext {
+    config: PipelineConfig,
+    s3: aws_sdk_s3::Client,
+    lambda: aws_sdk_lambda::Client,
+}
+
+impl gt_app::ContextProvider<PipelineConfig> for PipelineContext {
+    fn new(
+        config: PipelineConfig,
+        aws: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(Self {
+            config,
+            s3: aws_sdk_s3::Client::new(&aws),
+            lambda: aws_sdk_lambda::Client::new(&aws),
+        })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -266,33 +294,30 @@ async fn download(
 pub async fn run(
     upload_id: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let batch_id = env::var("AWS_BATCH_JOB_ID")?;
-    for id in [upload_id, &batch_id] {
+    let PipelineContext { config, s3, lambda } =
+        gt_app::create_app_context().await?;
+    let batch_id = &config.aws_batch_job_id;
+    for id in [upload_id, batch_id] {
         if id.is_empty()
             || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         {
             return Err("Invalid job identity".into());
         }
     }
-    let staging = env::var("STAGING_BUCKET")?;
-    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .load()
-        .await;
-    let s3 = aws_sdk_s3::Client::new(&config);
     let input = s3
         .get_object()
-        .bucket(&staging)
+        .bucket(&config.staging_bucket)
         .key(format!("inputs/{upload_id}.json"))
         .send()
         .await?;
     let manifest: Manifest =
         serde_json::from_slice(&input.body.collect().await?.into_bytes())?;
-    if !manifest.matches(upload_id, &env::var("INPUT_PREFIX")?) {
+    if !manifest.matches(upload_id, &config.input_prefix) {
         return Err("Invalid upload manifest".into());
     }
     let mut worker = Worker {
-        lambda: aws_sdk_lambda::Client::new(&config),
-        function: env::var("YOUTUBE_CREDENTIALS_FUNCTION")?,
+        lambda,
+        function: config.youtube_credentials_function,
         target: Target {
             owner: &manifest.owner_id,
             connection: &manifest.connection_id,
@@ -303,9 +328,7 @@ pub async fn run(
             .build()?,
     };
     let outcome =
-        match download(&s3, &env::var("INPUT_BUCKET")?, &manifest.input_key)
-            .await
-        {
+        match download(&s3, &config.input_bucket, &manifest.input_key).await {
             Ok(mut file) => {
                 transfer(&mut worker, &manifest.metadata, &mut file).await
             }
@@ -316,7 +339,7 @@ pub async fn run(
         Err(code) => json!({ "version": 1, "failureCode": code }),
     };
     s3.put_object()
-        .bucket(staging)
+        .bucket(config.staging_bucket)
         .key(format!("results/{upload_id}/{batch_id}.json"))
         .content_type("application/json")
         .body(ByteStream::from(serde_json::to_vec(&result)?))

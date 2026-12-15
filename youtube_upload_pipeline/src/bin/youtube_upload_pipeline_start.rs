@@ -1,11 +1,9 @@
-use aws_config::BehaviorVersion;
 use aws_sdk_s3::{error::ProvideErrorMetadata, primitives::ByteStream};
-use figment::{Figment, providers::Env};
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use youtube_upload_pipeline::{
-    Config, canonical_uuid, event_detail, identifier, init_tracing,
+    Config, canonical_uuid, event_detail, identifier,
 };
 
 const SUBMITTED: &str = "YouTubeUploadSubmitted";
@@ -141,6 +139,29 @@ struct Services {
     events: aws_sdk_eventbridge::Client,
 }
 
+impl gt_app::ContextProvider<StartConfig> for Services {
+    fn new(
+        config: StartConfig,
+        aws: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(Self {
+            config,
+            // SubmitJob has no idempotency token.
+            batch: aws_sdk_batch::Client::from_conf(
+                aws_sdk_batch::config::Builder::from(&aws)
+                    .retry_config(
+                        aws_sdk_batch::config::retry::RetryConfig::standard()
+                            .with_max_attempts(1),
+                    )
+                    .build(),
+            ),
+            s3: aws_sdk_s3::Client::new(&aws),
+            sqs: aws_sdk_sqs::Client::new(&aws),
+            events: aws_sdk_eventbridge::Client::new(&aws),
+        })
+    }
+}
+
 impl Effects for Services {
     async fn reserve(
         &self,
@@ -246,24 +267,7 @@ async fn start(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    init_tracing();
-    let config = Figment::new().merge(Env::raw()).extract()?;
-    let aws = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let services = &Services {
-        config,
-        // SubmitJob has no idempotency token.
-        batch: aws_sdk_batch::Client::from_conf(
-            aws_sdk_batch::config::Builder::from(&aws)
-                .retry_config(
-                    aws_sdk_batch::config::retry::RetryConfig::standard()
-                        .with_max_attempts(1),
-                )
-                .build(),
-        ),
-        s3: aws_sdk_s3::Client::new(&aws),
-        sqs: aws_sdk_sqs::Client::new(&aws),
-        events: aws_sdk_eventbridge::Client::new(&aws),
-    };
+    let services: &Services = &gt_app::create_app_context().await?;
     run(service_fn(move |event: LambdaEvent<Value>| async move {
         start(event.payload, services, &services.config.input_prefix).await
     }))
@@ -276,6 +280,40 @@ mod tests {
     use tokio::sync::Mutex;
 
     const UPLOAD: &str = "9382c7f4-28e5-406f-a669-b434e74fe4be";
+
+    #[tokio::test]
+    async fn starter_disables_batch_retries_even_when_the_sdk_enables_them() {
+        use gt_app::ContextProvider;
+
+        let config = serde_json::from_value(json!({
+            "event_bus": "bus", "event_source": "pipeline",
+            "job_queue": "queue", "job_definition": "definition",
+            "staging_bucket": "private", "input_prefix": "renders/",
+            "failure_queue": "dlq"
+        }))
+        .unwrap();
+        let aws = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .retry_config(
+                aws_config::retry::RetryConfig::standard()
+                    .with_max_attempts(3),
+            )
+            .build();
+        let services = Services::new(config, aws).await;
+        assert_eq!(
+            services
+                .batch
+                .config()
+                .retry_config()
+                .unwrap()
+                .max_attempts(),
+            1
+        );
+        assert_eq!(
+            services.s3.config().retry_config().unwrap().max_attempts(),
+            3
+        );
+    }
 
     fn request() -> Value {
         json!({

@@ -1,10 +1,8 @@
-use aws_config::BehaviorVersion;
 use aws_sdk_s3::operation::get_object::GetObjectError;
-use figment::{Figment, providers::Env};
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use serde_json::{Value, json};
 use youtube_upload_pipeline::{
-    Config, canonical_uuid, event_detail, identifier, init_tracing,
+    Config, canonical_uuid, event_detail, identifier,
 };
 
 trait Effects: Sync {
@@ -23,6 +21,19 @@ struct Services {
     config: Config,
     s3: aws_sdk_s3::Client,
     events: aws_sdk_eventbridge::Client,
+}
+
+impl gt_app::ContextProvider<Config> for Services {
+    fn new(
+        config: Config,
+        aws: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(Self {
+            config,
+            s3: aws_sdk_s3::Client::new(&aws),
+            events: aws_sdk_eventbridge::Client::new(&aws),
+        })
+    }
 }
 
 impl Effects for Services {
@@ -113,14 +124,7 @@ async fn report(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    init_tracing();
-    let config = Figment::new().merge(Env::raw()).extract()?;
-    let aws = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let services = &Services {
-        config,
-        s3: aws_sdk_s3::Client::new(&aws),
-        events: aws_sdk_eventbridge::Client::new(&aws),
-    };
+    let services: &Services = &gt_app::create_app_context().await?;
     run(service_fn(move |event: LambdaEvent<Value>| async move {
         report(&event.payload, services, &services.config).await
     }))

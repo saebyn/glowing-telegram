@@ -5018,7 +5018,6 @@ dependencies = [
  "aws-sdk-lambda",
  "aws-sdk-s3",
  "chrono",
- "figment",
  "gt_app",
  "reqwest 0.13.5",
  "serde",
@@ -5026,7 +5025,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "types",
 ]
 
@@ -5884,13 +5882,12 @@ dependencies = [
  "aws-sdk-eventbridge",
  "aws-sdk-s3",
  "aws-sdk-sqs",
- "figment",
+ "gt_app",
  "lambda_runtime",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

@@ -82,7 +82,7 @@ pub async fn main() {
     {
         if pipeline::run(upload_id).await.is_err() {
             // Never log provider responses, session URLs or credential payloads.
-            eprintln!("Upload worker could not record its result");
+            tracing::error!("Upload worker could not record its result");
             std::process::exit(1);
         }
         return;

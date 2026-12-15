@@ -2,6 +2,31 @@ use super::*;
 use std::collections::VecDeque;
 use std::future::ready;
 
+#[tokio::test]
+async fn worker_context_requires_only_pipeline_and_batch_settings() {
+    use gt_app::ContextProvider;
+
+    let config = serde_json::from_value(json!({
+        "aws_batch_job_id": "batch-1",
+        "staging_bucket": "private",
+        "input_bucket": "videos",
+        "input_prefix": "renders/",
+        "youtube_credentials_function": "credentials"
+    }))
+    .unwrap();
+    let aws = aws_config::SdkConfig::builder()
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-west-2"))
+        .build();
+    let context = PipelineContext::new(config, aws).await;
+    assert_eq!(context.config.aws_batch_job_id, "batch-1");
+    assert_eq!(context.s3.config().region().unwrap().as_ref(), "us-west-2");
+    assert_eq!(
+        context.lambda.config().region().unwrap().as_ref(),
+        "us-west-2"
+    );
+}
+
 fn input() -> Value {
     json!({
         "version":1, "uploadId":"job", "inputKey":"renders/a.mp4",
