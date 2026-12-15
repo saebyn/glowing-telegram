@@ -1,3 +1,4 @@
+import { checkYouTubeUploads } from './youtubeUploadPipeline';
 import { checkYouTubeConnections } from './youtubeConnections';
 import { strict as assert } from 'node:assert';
 import {
@@ -82,6 +83,7 @@ const pipeline = new RenderPipeline(renderStack, 'Render', {
   outputPrefix: 'renders/',
 });
 checkYouTubeConnections(app);
+checkYouTubeUploads(new App({ outdir: 'uploads.out' }));
 const template = Template.fromStack(stack);
 template.resourceCountIs('AWS::Lambda::Function', 3);
 template.resourceCountIs('AWS::Logs::LogGroup', 3);
