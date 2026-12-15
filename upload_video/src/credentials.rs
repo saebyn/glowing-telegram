@@ -9,10 +9,17 @@ const UNAVAILABLE: &str =
 const INVALID_TARGET: &str =
     "Missing or mismatched YouTube connection. Check the upload target";
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CredentialError {
+    Reconnect,
+    InvalidTarget,
+    Unavailable,
+}
+
 pub struct Target<'a> {
-    owner: &'a str,
-    connection: &'a str,
-    channel: &'a str,
+    pub owner: &'a str,
+    pub connection: &'a str,
+    pub channel: &'a str,
 }
 
 impl<'a> Target<'a> {
@@ -30,50 +37,79 @@ impl<'a> Target<'a> {
         })
     }
 
-    fn request(&self) -> Value {
-        json!({ "operation":"getAccessToken", "ownerId":self.owner, "connectionId":self.connection })
+    fn request(&self, force_refresh: bool) -> Value {
+        let mut request = json!({ "operation":"getAccessToken", "ownerId":self.owner, "connectionId":self.connection });
+        if force_refresh {
+            request["forceRefresh"] = json!(true);
+        }
+        request
     }
 
-    fn decode(&self, payload: &[u8]) -> Result<String, &'static str> {
-        let body: Value =
-            serde_json::from_slice(payload).map_err(|_| UNAVAILABLE)?;
+    fn decode(&self, payload: &[u8]) -> Result<String, CredentialError> {
+        let body: Value = serde_json::from_slice(payload)
+            .map_err(|_| CredentialError::Unavailable)?;
         if body["ok"] != true {
             return Err(match body["error"]["code"].as_str() {
                 Some(
                     "REAUTHORIZATION_REQUIRED"
                     | "INSUFFICIENT_SCOPES"
                     | "CONNECTION_DISCONNECTED",
-                ) => RECONNECT,
-                Some("CONNECTION_NOT_FOUND") => INVALID_TARGET,
-                _ => UNAVAILABLE,
+                ) => CredentialError::Reconnect,
+                Some("CONNECTION_NOT_FOUND" | "CHANNEL_MISMATCH") => {
+                    CredentialError::InvalidTarget
+                }
+                _ => CredentialError::Unavailable,
             });
         }
         if body["result"]["channelId"] != self.channel {
-            return Err(INVALID_TARGET);
+            return Err(CredentialError::InvalidTarget);
         }
         body["result"]["accessToken"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .ok_or(UNAVAILABLE)
+            .ok_or(CredentialError::Unavailable)
     }
 
     pub async fn token(
         &self,
         context: &crate::AppContext,
     ) -> Result<String, &'static str> {
-        let response = context
-            .lambda_client
+        self.fetch(
+            &context.lambda_client,
+            &context.config.youtube_credentials_function,
+            false,
+        )
+        .await
+        .map_err(|reason| match reason {
+            CredentialError::Reconnect => RECONNECT,
+            CredentialError::InvalidTarget => INVALID_TARGET,
+            CredentialError::Unavailable => UNAVAILABLE,
+        })
+    }
+
+    pub async fn fetch(
+        &self,
+        client: &aws_sdk_lambda::Client,
+        function: &str,
+        force_refresh: bool,
+    ) -> Result<String, CredentialError> {
+        let response = client
             .invoke()
-            .function_name(&context.config.youtube_credentials_function)
-            .payload(Blob::new(self.request().to_string()))
+            .function_name(function)
+            .payload(Blob::new(self.request(force_refresh).to_string()))
             .send()
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .map_err(|_| CredentialError::Unavailable)?;
         if response.function_error().is_some() {
-            return Err(UNAVAILABLE);
+            return Err(CredentialError::Unavailable);
         }
-        self.decode(response.payload().ok_or(UNAVAILABLE)?.as_ref())
+        self.decode(
+            response
+                .payload()
+                .ok_or(CredentialError::Unavailable)?
+                .as_ref(),
+        )
     }
 }
 
@@ -91,9 +127,10 @@ mod tests {
         .unwrap();
         let target = Target::from_episode(&episode).unwrap();
         assert_eq!(
-            target.request(),
+            target.request(false),
             json!({"operation":"getAccessToken","ownerId":"owner","connectionId":"connection"})
         );
+        assert_eq!(target.request(true)["forceRefresh"], true);
         let response = |channel| {
             json!({"ok":true,"result":{"accessToken":"token","channelId":channel}}).to_string()
         };
@@ -103,19 +140,19 @@ mod tests {
         );
         assert_eq!(
             target.decode(response("different").as_bytes()),
-            Err(INVALID_TARGET)
+            Err(CredentialError::InvalidTarget)
         );
         assert_eq!(
             target.decode(
                 br#"{"ok":false,"error":{"code":"REAUTHORIZATION_REQUIRED"}}"#
             ),
-            Err(RECONNECT)
+            Err(CredentialError::Reconnect)
         );
         assert_eq!(
             target.decode(
                 br#"{"ok":false,"error":{"code":"PROVIDER_UNAVAILABLE"}}"#
             ),
-            Err(UNAVAILABLE)
+            Err(CredentialError::Unavailable)
         );
         episode.youtube_connection_id = None;
         assert!(Target::from_episode(&episode).is_err());

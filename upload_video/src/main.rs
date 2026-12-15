@@ -1,4 +1,5 @@
 mod credentials;
+mod pipeline;
 use credentials::Target;
 use serde::Deserialize;
 use types::Episode;
@@ -75,19 +76,45 @@ impl gt_app::ContextProvider<Config> for AppContext {
  */
 #[tokio::main]
 pub async fn main() {
-    // Read configuration from environment variables with figment
-    let app_context = gt_app::create_app_context().await.unwrap();
-
-    // 1. get the record ids from the command line for the projects
     let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, upload_id] = args.as_slice()
+        && flag == "--pipeline"
+    {
+        if pipeline::run(upload_id).await.is_err() {
+            // Never log provider responses, session URLs or credential payloads.
+            eprintln!("Upload worker could not record its result");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() != 2 {
         eprintln!("Usage: {} '<record_id>'", args[0]);
         std::process::exit(1);
     }
+    let app_context = gt_app::create_app_context().await.unwrap();
     let record_id = &args[1];
 
     // Upload the video to YouTube
     upload_video(&app_context, record_id).await.unwrap();
+}
+
+fn episode_metadata(episode: &Episode) -> serde_json::Value {
+    serde_json::json!({
+        "snippet": {
+            "title": episode.title,
+            "description": episode.description,
+            "tags": episode.tags,
+            "categoryId": episode.category,
+            "defaultLanguage": "en-US",
+            "defaultAudioLanguage": "en-US",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "embeddable": true,
+            "license": "creativeCommon",
+            "selfDeclaredMadeForKids": false,
+        },
+    })
 }
 
 async fn upload_video(
@@ -130,7 +157,8 @@ async fn upload_video(
         youtube::create_upload_url(
             &context.reqwest_client,
             access_token.as_str(),
-            &episode,
+            &episode_metadata(&episode),
+            episode.notify_subscribers.unwrap_or(false),
             &video_file,
         )
         .await?
@@ -205,11 +233,11 @@ async fn upload_video(
                     record_id,
                     upload_url.as_str(),
                     wait_time_ms,
-                    start_byte,
+                    new_start_byte,
                 )
                 .await?;
             }
-            UploadStatus::PermanentFailure => {
+            UploadStatus::PermanentFailure | UploadStatus::Unauthorized => {
                 tracing::error!("Permanent failure");
                 // if there was a permanent failure, update the episode record with the error message
                 update_episode_record_with_error(
@@ -379,4 +407,26 @@ async fn update_episode_record_with_error(
     update.send().await?;
 
     Ok(())
+}
+
+#[test]
+fn legacy_episodes_keep_private_uploads_and_the_original_license() {
+    let episode: Episode = serde_json::from_value(serde_json::json!({
+        "title": "Example", "description": "Description", "category": 20,
+        "tags": ["a","b"], "notify_subscribers": true,
+    }))
+    .unwrap();
+    assert_eq!(
+        episode_metadata(&episode),
+        serde_json::json!({
+            "snippet": {
+                "title": "Example", "description":"Description", "categoryId": 20,
+                "tags": ["a","b"], "defaultLanguage":"en-US","defaultAudioLanguage":"en-US"
+            },
+            "status": {
+                "privacyStatus": "private", "embeddable": true,
+                "license": "creativeCommon", "selfDeclaredMadeForKids": false,
+            }
+        })
+    );
 }
