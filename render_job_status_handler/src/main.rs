@@ -129,18 +129,17 @@ async fn apply_event(
             .await?;
         }
         EventKind::RenderCompleted => {
-            let output = media_url(
-                media_domain,
-                detail.output_key.as_deref().ok_or("Missing output key")?,
-            )?;
+            let output_key =
+                detail.output_key.as_deref().ok_or("Missing output key")?;
+            let output_url = media_url(media_domain, output_key)?;
             let seconds = detail
                 .render_seconds
                 .filter(|seconds| *seconds > 0)
                 .ok_or("Invalid render duration")?;
             tx.execute(
                 "UPDATE render_jobs SET status = 'completed', progress = 100, \
-                 error_message = NULL, updated_at = NOW() WHERE id = $1",
-                &[&detail.render_id],
+                 output_key = $2, error_message = NULL, updated_at = NOW() WHERE id = $1",
+                &[&detail.render_id, &output_key],
             )
             .await?;
             tx.execute(
@@ -148,7 +147,7 @@ async fn apply_event(
                  WHERE e.id = $2 AND e.tenant_id = $3 AND e.status = 'rendering' \
                  AND NOT EXISTS (SELECT 1 FROM render_jobs AS r WHERE r.episode_id = e.id \
                     AND r.tenant_id = e.tenant_id AND r.status = 'running')",
-                &[&output, &episode_id, &tenant_id],
+                &[&output_url, &episode_id, &tenant_id],
             ).await?;
             tx.execute(
                 "INSERT INTO usage_records (id, tenant_id, resource_type, render_job_id, render_seconds) \
@@ -234,6 +233,17 @@ mod tests {
         assert!(media_url("https://media.example.test", key).is_err());
     }
 
+    fn completion(batch_id: &str, key: Option<&str>) -> RenderEvent {
+        serde_json::from_value(serde_json::json!({
+            "detail-type": "RenderCompleted",
+            "detail": {
+                "version": 1, "renderId": "job", "batchJobId": batch_id,
+                "renderSeconds": 55, "outputKey": key
+            }
+        }))
+        .unwrap()
+    }
+
     #[tokio::test]
     #[ignore = "requires a local test database via RENDER_TEST_DATABASE_URL"]
     async fn applies_redelivered_and_out_of_order_events_to_postgres() {
@@ -246,7 +256,7 @@ mod tests {
         client.batch_execute("
             CREATE TEMP TABLE episodes (id text PRIMARY KEY, tenant_id text, status text, rendered_hls_url text, updated_at timestamptz);
             CREATE TEMP TABLE render_jobs (id text PRIMARY KEY, tenant_id text, episode_id text, status text,
-                glowing_telegram_id text, progress integer, error_message text, updated_at timestamptz);
+                glowing_telegram_id text, progress integer, error_message text, output_key text, updated_at timestamptz);
             CREATE TEMP TABLE usage_records (id text PRIMARY KEY, tenant_id text, resource_type text, render_job_id text, render_seconds integer);
             INSERT INTO episodes VALUES ('episode', 'tenant', 'rendering');
             INSERT INTO render_jobs VALUES ('job', 'tenant', 'episode', 'running', 'attempt', 0);
@@ -268,24 +278,45 @@ mod tests {
         event.kind = EventKind::RenderFailed;
         event.detail.batch_job_id = "old-attempt".into();
         apply_event(&mut client, domain, &event).await.unwrap();
-        event.kind = EventKind::RenderCompleted;
-        event.detail.batch_job_id = "attempt".into();
-        event.detail.render_seconds = Some(55);
-        event.detail.output_key = Some(
-            "new/renders/9382c7f4-28e5-406f-a669-b434e74fe4be.mp4".into(),
-        );
-        apply_event(&mut client, domain, &event).await.unwrap();
-        apply_event(&mut client, domain, &event).await.unwrap();
-        event.kind = EventKind::RenderFailed;
-        apply_event(&mut client, domain, &event).await.unwrap();
-        event.kind = EventKind::RenderProgress;
-        apply_event(&mut client, domain, &event).await.unwrap();
-        let job = client
-            .query_one("SELECT status, progress FROM render_jobs", &[])
+
+        let key = "new/renders/9382c7f4-28e5-406f-a669-b434e74fe4be.mp4";
+        let other_key = "new/renders/95569afc-c551-4911-9846-6ac246820c67.mp4";
+        let stale = completion("old-attempt", Some(other_key));
+        apply_event(&mut client, domain, &stale).await.unwrap();
+
+        for invalid_key in [None, Some("private/clip.mp4")] {
+            let invalid = completion("attempt", invalid_key);
+            assert!(apply_event(&mut client, domain, &invalid).await.is_err());
+        }
+        let running = client
+            .query_one("SELECT status, output_key FROM render_jobs", &[])
             .await
             .unwrap();
-        assert_eq!(job.get::<_, String>(0), "completed");
-        assert_eq!(job.get::<_, i32>(1), 100);
+        assert_eq!(running.get::<_, String>("status"), "running");
+        assert_eq!(running.get::<_, Option<String>>("output_key"), None);
+
+        let completed = completion("attempt", Some(key));
+        apply_event(&mut client, domain, &completed).await.unwrap();
+        // Neither a replay nor a conflicting late completion can replace the output.
+        apply_event(&mut client, domain, &completed).await.unwrap();
+        let conflict = completion("attempt", Some(other_key));
+        apply_event(&mut client, domain, &conflict).await.unwrap();
+        event.detail.batch_job_id = "attempt".into();
+        for kind in [EventKind::RenderFailed, EventKind::RenderProgress] {
+            event.kind = kind;
+            apply_event(&mut client, domain, &event).await.unwrap();
+        }
+
+        let job = client
+            .query_one(
+                "SELECT status, progress, output_key FROM render_jobs",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.get::<_, String>("status"), "completed");
+        assert_eq!(job.get::<_, i32>("progress"), 100);
+        assert_eq!(job.get::<_, Option<&str>>("output_key"), Some(key));
         let episode = client
             .query_one("SELECT status, rendered_hls_url FROM episodes", &[])
             .await
@@ -293,7 +324,7 @@ mod tests {
         assert_eq!(episode.get::<_, String>(0), "rendered");
         assert_eq!(
             episode.get::<_, String>(1),
-            "https://media.example.test/new/renders/9382c7f4-28e5-406f-a669-b434e74fe4be.mp4"
+            format!("https://{domain}/{key}")
         );
         let usage = client
             .query("SELECT render_seconds FROM usage_records", &[])
