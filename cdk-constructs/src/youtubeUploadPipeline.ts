@@ -20,8 +20,8 @@ export interface YouTubeUploadPipelineProps {
   readonly jobQueue: batch.IJobQueue;
   /** Batch upload worker. */
   readonly image: ecs.ContainerImage;
-  /** One image serves the starter and reporter in separate Lambda functions. */
-  readonly serviceImage: lambda.DockerImageCode;
+  readonly startImage: lambda.DockerImageCode;
+  readonly reporterImage: lambda.DockerImageCode;
   readonly inputBucket: s3.IBucket;
   /** Relative prefix for MP4 objects, ending in a slash. */
   readonly inputPrefix: string;
@@ -108,10 +108,10 @@ export class YouTubeUploadPipeline extends Construct {
       JOB_QUEUE: props.jobQueue.jobQueueArn,
     };
     this.start = new lambda.DockerImageFunction(this, 'StartUpload', {
-      code: props.serviceImage,
+      code: props.startImage,
       timeout: Duration.seconds(30),
       environment: {
-        ...environment, SERVICE_ROLE: 'start', INPUT_PREFIX: props.inputPrefix,
+        ...environment, INPUT_PREFIX: props.inputPrefix,
         FAILURE_QUEUE: this.failureQueue.queueUrl,
       },
     });
@@ -124,9 +124,9 @@ export class YouTubeUploadPipeline extends Construct {
     this.failureQueue.grantSendMessages(this.start);
 
     const reporter = new lambda.DockerImageFunction(this, 'ReportStatus', {
-      code: props.serviceImage,
+      code: props.reporterImage,
       timeout: Duration.seconds(30),
-      environment: { ...environment, SERVICE_ROLE: 'report' },
+      environment,
       onFailure: new destinations.SqsDestination(this.failureQueue),
     });
     staging.grantRead(reporter, 'results/*');

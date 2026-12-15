@@ -6,7 +6,7 @@ stores upload status. The pipeline has no access to the host database.
 
 ## Deployment
 
-Use the matching stable release of the npm package and both container images.
+Use the matching stable release of the npm package and all three container images.
 The release workflow creates the ECR repositories before building the images.
 Use the release tag or an immutable digest for each image.
 
@@ -21,7 +21,8 @@ const uploads = new YouTubeUploadPipeline(stack, 'Uploads', {
   inputPrefix: 'renders/',
   credentials: connections.credentials,
   image: ContainerImage.fromEcrRepository(workerRepo, release),
-  serviceImage: DockerImageCode.fromEcr(serviceRepo, { tagOrDigest: release }),
+  startImage: DockerImageCode.fromEcr(startRepo, { tagOrDigest: release }),
+  reporterImage: DockerImageCode.fromEcr(reporterRepo, { tagOrDigest: release }),
   assignPublicIp: true, // Only for a public subnet without NAT.
 });
 uploads.start.grantInvoke(hostBackend);
@@ -30,8 +31,10 @@ uploads.start.grantInvoke(hostBackend);
 - `workerRepo` is `glowing-telegram/upload-video`. The worker runs with
   `--pipeline <uploadId>`. The existing single episode ID command continues to
   use the original application queue and episode store.
-- `serviceRepo` is `glowing-telegram/youtube-upload-pipeline`. Separate starter
-  and reporter Lambda functions use the same image with distinct roles.
+- `startRepo` is `glowing-telegram/youtube-upload-pipeline-start`.
+- `reporterRepo` is `glowing-telegram/youtube-upload-pipeline-reporter`.
+  The two Lambda binaries live in the `youtube_upload_pipeline` Rust workspace
+  member. Run `cargo test -p youtube_upload_pipeline` to test both handlers.
 - The Fargate queue needs outbound access to S3, Lambda and YouTube. Leave room
   for the image and downloaded MP4 within 100 GiB of ephemeral storage. Jobs
   time out after two hours. Drain running jobs before changing the job definition

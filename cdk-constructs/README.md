@@ -110,7 +110,7 @@ See the [invocation and event contracts](https://github.com/saebyn/glowing-teleg
 
 `YouTubeUploadPipeline` uploads an MP4 from S3 using a pinned connection from
 `YouTubeConnections`. Supply a Fargate queue, a source bucket and key prefix,
-the credentials function, the upload worker image and the Lambda service image.
+the credentials function, the upload worker image and separate starter and reporter Lambda images.
 Invoke `start` from a trusted backend and subscribe to `eventBus` using
 `eventSource` and `YOUTUBE_UPLOAD_EVENT_TYPES`. The host authorizes the object
 and channel and stores the result. Only a confirmed video ID signals completion.

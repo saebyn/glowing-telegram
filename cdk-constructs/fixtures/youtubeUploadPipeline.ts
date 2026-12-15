@@ -17,7 +17,10 @@ export function checkYouTubeUploads(app: App) {
       service: 'batch', resource: 'job-queue', resourceName: 'uploads',
     })),
     image: ContainerImage.fromRegistry('example/upload-worker:v1'),
-    serviceImage: DockerImageCode.fromEcr(Repository.fromRepositoryName(stack, 'Service', 'example/uploads'), {
+    startImage: DockerImageCode.fromEcr(Repository.fromRepositoryName(stack, 'Start', 'example/upload-start'), {
+      tagOrDigest: 'v1',
+    }),
+    reporterImage: DockerImageCode.fromEcr(Repository.fromRepositoryName(stack, 'Reporter', 'example/upload-reporter'), {
       tagOrDigest: 'v1',
     }),
     inputBucket: new Bucket(stack, 'Input'),
@@ -47,11 +50,15 @@ export function checkYouTubeUploads(app: App) {
   });
   for (const instance of [first, second]) {
     const definition = stack.resolve(instance.jobDefinition.jobDefinitionArn);
-    for (const role of ['start', 'report']) {
+    for (const role of ['start', 'reporter']) {
       t.hasResourceProperties('AWS::Lambda::Function', {
         PackageType: 'Image',
+        Code: { ImageUri: { 'Fn::Join': ['', Match.arrayWith([`/example/upload-${role}:v1`])] } },
         Environment: { Variables: Match.objectLike({
-          SERVICE_ROLE: role, EVENT_SOURCE: instance.eventSource, JOB_DEFINITION: definition,
+          EVENT_SOURCE: instance.eventSource, JOB_DEFINITION: definition,
+          INPUT_PREFIX: role === 'start' ? props.inputPrefix : Match.absent(),
+          FAILURE_QUEUE: role === 'start' ? stack.resolve(instance.failureQueue.queueUrl) : Match.absent(),
+          SERVICE_ROLE: Match.absent(),
         }) },
       });
     }

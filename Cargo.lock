@@ -5876,6 +5876,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "youtube_upload_pipeline"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-batch",
+ "aws-sdk-eventbridge",
+ "aws-sdk-s3",
+ "aws-sdk-sqs",
+ "figment",
+ "lambda_runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.7.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"

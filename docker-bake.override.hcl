@@ -137,8 +137,14 @@ target "youtube_connections" {
   ]
 }
 
-target "youtube_upload_pipeline" {
+target "youtube_upload_pipeline_start" {
   tags = [
-    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-upload-pipeline:${IMAGE_TAG}"
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-upload-pipeline-start:${IMAGE_TAG}"
+  ]
+}
+
+target "youtube_upload_pipeline_reporter" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-upload-pipeline-reporter:${IMAGE_TAG}"
   ]
 }
