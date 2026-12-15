@@ -23,6 +23,7 @@ group "all" {
     "websocket_lambda",
     "widget_updater_lambda",
     "youtube_connections",
+    "youtube_upload_pipeline",
     "youtube_lambda",
     "youtube_uploader_lambda",
   ]
@@ -46,6 +47,7 @@ group "batch1" {
     "websocket_lambda",
     "widget_updater_lambda",
     "youtube_connections",
+    "youtube_upload_pipeline",
     "youtube_lambda",
     "youtube_uploader_lambda",
   ]
@@ -214,4 +216,11 @@ target "youtube_connections" {
   context = "."
   target = "youtube_connections"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-connections:latest"]
+}
+
+target "youtube_upload_pipeline" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "youtube_upload_pipeline"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/youtube-upload-pipeline:latest"]
 }

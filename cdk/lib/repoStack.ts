@@ -31,6 +31,7 @@ export default class RepoStack extends cdk.Stack {
         'twitch-lambda',
         'youtube-lambda',
         'youtube-connections',
+        'youtube-upload-pipeline',
         'youtube-uploader-lambda',
         'media-lambda',
         'render-job',
