@@ -1,10 +1,7 @@
-use aws_config::BehaviorVersion;
 use aws_sdk_s3::primitives::ByteStream;
-use figment::{Figment, providers::Env};
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use render_pipeline::{
-    EventConfig, Publisher, event_detail, init_tracing, valid_batch_job_id,
-    valid_render_id,
+    EventConfig, Publisher, event_detail, valid_batch_job_id, valid_render_id,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,10 +38,40 @@ struct Services {
     s3: aws_sdk_s3::Client,
     sqs: aws_sdk_sqs::Client,
     publisher: Publisher,
+    output_prefix: String,
     staging_bucket: String,
     job_queue: String,
     job_definition: String,
     failure_queue: String,
+}
+
+impl gt_app::ContextProvider<Config> for Services {
+    fn new(
+        config: Config,
+        aws_config: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(Self {
+            output_prefix: config.output_prefix,
+            batch: aws_sdk_batch::Client::from_conf(
+                aws_sdk_batch::config::Builder::from(&aws_config)
+                    .retry_config(
+                        aws_sdk_batch::config::retry::RetryConfig::standard()
+                            .with_max_attempts(1),
+                    )
+                    .build(),
+            ),
+            s3: aws_sdk_s3::Client::new(&aws_config),
+            sqs: aws_sdk_sqs::Client::new(&aws_config),
+            publisher: Publisher {
+                client: aws_sdk_eventbridge::Client::new(&aws_config),
+                config: config.events,
+            },
+            staging_bucket: config.staging_bucket,
+            job_queue: config.job_queue,
+            job_definition: config.job_definition,
+            failure_queue: config.failure_queue,
+        })
+    }
 }
 
 impl Effects for Services {
@@ -194,31 +221,8 @@ async fn start(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    init_tracing();
-    let config: Config = Figment::new().merge(Env::raw()).extract()?;
-    let aws_config =
-        aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let services = &Services {
-        batch: aws_sdk_batch::Client::from_conf(
-            aws_sdk_batch::config::Builder::from(&aws_config)
-                .retry_config(
-                    aws_sdk_batch::config::retry::RetryConfig::standard()
-                        .with_max_attempts(1),
-                )
-                .build(),
-        ),
-        s3: aws_sdk_s3::Client::new(&aws_config),
-        sqs: aws_sdk_sqs::Client::new(&aws_config),
-        publisher: Publisher {
-            client: aws_sdk_eventbridge::Client::new(&aws_config),
-            config: config.events,
-        },
-        staging_bucket: config.staging_bucket,
-        job_queue: config.job_queue,
-        job_definition: config.job_definition,
-        failure_queue: config.failure_queue,
-    };
-    let output_prefix = &config.output_prefix;
+    let services: &Services = &gt_app::create_app_context().await?;
+    let output_prefix = &services.output_prefix;
     run(service_fn(move |event: LambdaEvent<Value>| async move {
         start(&event.payload, services, output_prefix, Uuid::new_v4()).await
     }))
@@ -231,6 +235,31 @@ mod tests {
     use std::cell::RefCell;
 
     const ATTEMPT: &str = "9382c7f4-28e5-406f-a669-b434e74fe4be";
+
+    #[tokio::test]
+    async fn batch_uses_one_attempt_without_changing_s3_retries() {
+        use gt_app::ContextProvider;
+
+        let config = serde_json::from_value(json!({
+            "event_bus": "bus", "event_source": "render",
+            "staging_bucket": "private", "output_prefix": "renders/",
+            "job_queue": "queue", "job_definition": "definition",
+            "failure_queue": "dlq"
+        }))
+        .unwrap();
+        let aws = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .retry_config(
+                aws_config::retry::RetryConfig::standard()
+                    .with_max_attempts(3),
+            )
+            .build();
+        let services = Services::new(config, aws).await;
+        let batch = services.batch.config().retry_config().unwrap();
+        let s3 = services.s3.config().retry_config().unwrap();
+        assert_eq!(batch.max_attempts(), 1);
+        assert_eq!(s3.max_attempts(), 3);
+    }
 
     #[derive(Default)]
     struct Fake {

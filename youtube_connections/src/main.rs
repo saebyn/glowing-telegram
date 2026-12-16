@@ -5,9 +5,8 @@ mod service;
 mod service_tests;
 mod storage;
 
-use std::{env, sync::Arc, time::Duration};
+use std::time::Duration;
 
-use aws_config::BehaviorVersion;
 use aws_sdk_eventbridge::{
     Client as EventClient, types::PutEventsRequestEntry,
 };
@@ -135,27 +134,103 @@ fn envelope(result: Result<Value>) -> Value {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "service_role", rename_all = "lowercase")]
+enum Config {
+    Management(ConnectionConfig),
+    Credentials(ConnectionConfig),
+    Events {
+        event_bus: String,
+        event_source: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct ConnectionConfig {
+    table_name: String,
+    token_key_id: String,
+    oauth_client_secret_arn: String,
+    redirect_uri: String,
+}
+
+type Connections = Service<AwsStore, Google>;
+
+impl ConnectionConfig {
+    fn service(
+        self,
+        aws: &aws_config::SdkConfig,
+    ) -> std::result::Result<Connections, reqwest::Error> {
+        Ok(Service {
+            store: AwsStore {
+                db: aws_sdk_dynamodb::Client::new(aws),
+                kms: aws_sdk_kms::Client::new(aws),
+                table_name: self.table_name,
+                key_id: self.token_key_id,
+            },
+            provider: Google {
+                secrets: aws_sdk_secretsmanager::Client::new(aws),
+                secret_id: self.oauth_client_secret_arn,
+                redirect_uri: self.redirect_uri,
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(10))
+                    .build()?,
+            },
+        })
+    }
+}
+
+enum AppContext {
+    Management(Connections),
+    Credentials(Connections),
+    Events {
+        client: EventClient,
+        bus: String,
+        source: String,
+    },
+}
+
+type Startup = std::result::Result<AppContext, reqwest::Error>;
+
+impl gt_app::ContextProvider<Config> for Startup {
+    fn new(
+        config: Config,
+        aws: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(match config {
+            Config::Management(api) => {
+                api.service(&aws).map(AppContext::Management)
+            }
+            Config::Credentials(api) => {
+                api.service(&aws).map(AppContext::Credentials)
+            }
+            Config::Events {
+                event_bus,
+                event_source,
+            } => Ok(AppContext::Events {
+                client: EventClient::new(&aws),
+                bus: event_bus,
+                source: event_source,
+            }),
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Error> {
     // Never log payloads, authorization URLs, provider response bodies or credentials.
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .without_time()
-        .init();
-    let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let role = env::var("SERVICE_ROLE")?;
-    if role == "events" {
-        let client = Arc::new(EventClient::new(&config));
-        let bus = Arc::new(env::var("EVENT_BUS")?);
-        let source = Arc::new(env::var("EVENT_SOURCE")?);
-        return run(service_fn(move |event: LambdaEvent<StreamEvent>| {
-            let client = Arc::clone(&client);
-            let bus = Arc::clone(&bus);
-            let source = Arc::clone(&source);
-            async move {
+    let context = &gt_app::create_app_context::<Startup, Config>().await??;
+    let (service, management) = match context {
+        AppContext::Management(service) => (service, true),
+        AppContext::Credentials(service) => (service, false),
+        AppContext::Events {
+            client,
+            bus,
+            source,
+        } => {
+            return run(service_fn(move |event: LambdaEvent<StreamEvent>| async move {
                 for record in event.payload.records {
-                    if publish(&client, &bus, &source, &record).await.is_err()
-                    {
+                    if publish(client, bus, source, &record).await.is_err() {
                         tracing::error!("Connection event delivery failed");
                         return Ok::<_, Error>(json!({"batchItemFailures": [
                             {"itemIdentifier": record.dynamodb.sequence_number}
@@ -163,55 +238,27 @@ async fn main() -> std::result::Result<(), Error> {
                     }
                 }
                 Ok::<_, Error>(json!({"batchItemFailures": []}))
-            }
-        }))
-        .await;
-    }
-
-    if !matches!(role.as_str(), "management" | "credentials") {
-        return Err("Unknown connection service role".into());
-    }
-    let service = Arc::new(Service {
-        store: AwsStore {
-            db: aws_sdk_dynamodb::Client::new(&config),
-            kms: aws_sdk_kms::Client::new(&config),
-            table_name: env::var("TABLE_NAME")?,
-            key_id: env::var("TOKEN_KEY_ID")?,
-        },
-        provider: Google {
-            secrets: aws_sdk_secretsmanager::Client::new(&config),
-            secret_id: env::var("OAUTH_CLIENT_SECRET_ARN")?,
-            redirect_uri: env::var("REDIRECT_URI")?,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()?,
-        },
-    });
-    run(service_fn(move |event: LambdaEvent<Value>| {
-        let service = Arc::clone(&service);
-        let management = role == "management";
-        async move {
-            let result = if management {
-                match serde_json::from_value::<Request<Management>>(
-                    event.payload,
-                ) {
-                    Ok(request) => service.management(request).await,
-                    Err(_) => Err(Fault::InvalidRequest),
-                }
-            } else {
-                match serde_json::from_value::<Request<Credentials>>(
-                    event.payload,
-                ) {
-                    Ok(request) => service.credentials(request).await,
-                    Err(_) => Err(Fault::InvalidRequest),
-                }
-            };
-            if matches!(result, Err(Fault::ServiceUnavailable)) {
-                tracing::error!("Connection operation failed");
-            }
-            Ok::<_, Error>(envelope(result))
+            })).await;
         }
+    };
+    run(service_fn(move |event: LambdaEvent<Value>| async move {
+        let result = if management {
+            match serde_json::from_value::<Request<Management>>(event.payload)
+            {
+                Ok(request) => service.management(request).await,
+                Err(_) => Err(Fault::InvalidRequest),
+            }
+        } else {
+            match serde_json::from_value::<Request<Credentials>>(event.payload)
+            {
+                Ok(request) => service.credentials(request).await,
+                Err(_) => Err(Fault::InvalidRequest),
+            }
+        };
+        if matches!(result, Err(Fault::ServiceUnavailable)) {
+            tracing::error!("Connection operation failed");
+        }
+        Ok::<_, Error>(envelope(result))
     }))
     .await
 }
@@ -219,6 +266,48 @@ async fn main() -> std::result::Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn each_role_starts_with_only_its_own_settings() {
+        use gt_app::ContextProvider;
+
+        let aws = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let config = serde_json::from_value(json!({
+            "service_role": "events", "event_bus": "bus", "event_source": "connections"
+        })).unwrap();
+        let publisher = Startup::new(config, aws.clone()).await.unwrap();
+        assert!(matches!(publisher, AppContext::Events { bus, source, .. }
+            if bus == "bus" && source == "connections"));
+
+        for role in ["management", "credentials"] {
+            let config = serde_json::from_value(json!({
+                "service_role": role, "table_name": "connections",
+                "token_key_id": "key", "oauth_client_secret_arn": "secret",
+                "redirect_uri": "https://example.test/callback"
+            }))
+            .unwrap();
+            let context = Startup::new(config, aws.clone()).await.unwrap();
+            assert!(matches!(
+                (role, context),
+                ("management", AppContext::Management(_))
+                    | ("credentials", AppContext::Credentials(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_settings_and_unknown_roles_fail_at_startup() {
+        for config in [
+            json!({"service_role": "other"}),
+            json!({"service_role": "events", "event_bus": "bus"}),
+            json!({"service_role": "credentials", "table_name": "connections"}),
+            json!({"service_role": "management", "event_bus": "bus", "event_source": "events"}),
+        ] {
+            assert!(serde_json::from_value::<Config>(config).is_err());
+        }
+    }
 
     #[test]
     fn role_contracts_are_separate() {

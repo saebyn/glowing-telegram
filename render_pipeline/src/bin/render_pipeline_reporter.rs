@@ -1,9 +1,6 @@
-use aws_config::BehaviorVersion;
-use figment::{Figment, providers::Env};
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use render_pipeline::{
-    EventConfig, Publisher, event_detail, init_tracing, valid_batch_job_id,
-    valid_render_id,
+    EventConfig, Publisher, event_detail, valid_batch_job_id, valid_render_id,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +23,24 @@ struct Services {
     publisher: Publisher,
     s3: aws_sdk_s3::Client,
     staging_bucket: String,
+    output_prefix: String,
+}
+
+impl gt_app::ContextProvider<Config> for Services {
+    fn new(
+        config: Config,
+        aws_config: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        std::future::ready(Self {
+            output_prefix: config.output_prefix,
+            publisher: Publisher {
+                client: aws_sdk_eventbridge::Client::new(&aws_config),
+                config: config.events,
+            },
+            s3: aws_sdk_s3::Client::new(&aws_config),
+            staging_bucket: config.staging_bucket,
+        })
+    }
 }
 
 impl Effects for Services {
@@ -124,19 +139,8 @@ async fn report(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    init_tracing();
-    let config: Config = Figment::new().merge(Env::raw()).extract()?;
-    let aws_config =
-        aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let services = &Services {
-        publisher: Publisher {
-            client: aws_sdk_eventbridge::Client::new(&aws_config),
-            config: config.events,
-        },
-        s3: aws_sdk_s3::Client::new(&aws_config),
-        staging_bucket: config.staging_bucket,
-    };
-    let output_prefix = &config.output_prefix;
+    let services: &Services = &gt_app::create_app_context().await?;
+    let output_prefix = &services.output_prefix;
     run(service_fn(move |event: LambdaEvent<Value>| async move {
         report(&event.payload, services, output_prefix).await
     }))
@@ -147,6 +151,23 @@ async fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[tokio::test]
+    async fn reporter_starts_without_submission_settings() {
+        use gt_app::ContextProvider;
+
+        let config = serde_json::from_value(json!({
+            "event_bus": "bus", "event_source": "render",
+            "staging_bucket": "private", "output_prefix": "new/renders/"
+        }))
+        .unwrap();
+        let aws = aws_config::SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .build();
+        let services = Services::new(config, aws).await;
+        assert_eq!(services.output_prefix, "new/renders/");
+        assert_eq!(services.publisher.config.event_source, "render");
+    }
 
     struct Fake {
         calls: RefCell<Vec<Value>>,

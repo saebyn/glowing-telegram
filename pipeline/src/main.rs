@@ -1,15 +1,11 @@
-use std::sync::Arc;
-
-use aws_config::BehaviorVersion;
 use aws_sdk_lambda::{Client as LambdaClient, primitives::Blob};
-use figment::{Figment, providers::Env};
 use gt_postgres::PostgresConfig;
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use tokio_postgres::{Client as PgClient, Transaction};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Config {
     #[serde(flatten)]
     postgres: PostgresConfig,
@@ -75,11 +71,31 @@ fn start_decision(
     }
 }
 
-#[derive(Clone)]
 struct AppContext {
     lambda: LambdaClient,
-    config: Config,
-    database: Arc<tokio::sync::Mutex<PgClient>>,
+    render_start_function: String,
+    database: tokio::sync::Mutex<PgClient>,
+}
+
+type Startup = Result<AppContext, gt_postgres::ConnectError>;
+
+impl gt_app::ContextProvider<Config> for Startup {
+    async fn new(config: Config, aws: aws_config::SdkConfig) -> Self {
+        let database = gt_postgres::connect(&config.postgres, &aws).await?;
+        Ok(AppContext {
+            // The child may have submitted a job before an invocation response is lost.
+            lambda: LambdaClient::from_conf(
+                aws_sdk_lambda::config::Builder::from(&aws)
+                    .retry_config(
+                        aws_sdk_lambda::config::retry::RetryConfig::standard()
+                            .with_max_attempts(1),
+                    )
+                    .build(),
+            ),
+            render_start_function: config.render_start_function,
+            database: tokio::sync::Mutex::new(database),
+        })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -130,7 +146,7 @@ async fn invoke_pipeline(
     let response = context
         .lambda
         .invoke()
-        .function_name(&context.config.render_start_function)
+        .function_name(&context.render_start_function)
         .payload(Blob::new(payload.to_string().into_bytes()))
         .send()
         .await
@@ -397,42 +413,20 @@ async fn start_render(
 }
 
 async fn handler(
-    context: Arc<AppContext>,
+    context: &AppContext,
     event: LambdaEvent<StartRenderRequest>,
 ) -> Result<AcceptedResponse, Error> {
     let (request, _) = event.into_parts();
     let _ = request.operation;
-    start_render(&context, &request)
+    start_render(context, &request)
         .await
         .map_err(|error| Error::from(error.to_string()))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .without_time()
-        .init();
-
-    let config: Config = Figment::new().merge(Env::raw()).extract()?;
-    let aws_config =
-        aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let database = gt_postgres::connect(&config.postgres, &aws_config).await?;
-    let context = Arc::new(AppContext {
-        // The child may have submitted a job before an invocation response is lost.
-        lambda: LambdaClient::from_conf(
-            aws_sdk_lambda::config::Builder::from(&aws_config)
-                .retry_config(
-                    aws_sdk_lambda::config::retry::RetryConfig::standard()
-                        .with_max_attempts(1),
-                )
-                .build(),
-        ),
-        config,
-        database: Arc::new(tokio::sync::Mutex::new(database)),
-    });
-
-    run(service_fn(move |event| handler(context.clone(), event))).await
+    let context = &gt_app::create_app_context::<Startup, Config>().await??;
+    run(service_fn(move |event| handler(context, event))).await
 }
 
 #[cfg(test)]

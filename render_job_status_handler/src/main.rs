@@ -1,7 +1,3 @@
-use std::sync::Arc;
-
-use aws_config::BehaviorVersion;
-use figment::{Figment, providers::Env};
 use gt_postgres::PostgresConfig;
 use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use serde::Deserialize;
@@ -13,6 +9,23 @@ struct Config {
     #[serde(flatten)]
     postgres: PostgresConfig,
     media_domain: String,
+}
+
+struct AppContext {
+    database: tokio::sync::Mutex<Client>,
+    media_domain: String,
+}
+
+type Startup = Result<AppContext, gt_postgres::ConnectError>;
+
+impl gt_app::ContextProvider<Config> for Startup {
+    async fn new(config: Config, aws: aws_config::SdkConfig) -> Self {
+        let database = gt_postgres::connect(&config.postgres, &aws).await?;
+        Ok(AppContext {
+            database: tokio::sync::Mutex::new(database),
+            media_domain: config.media_domain,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -185,25 +198,17 @@ async fn apply_event(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .without_time()
-        .init();
-    let config: Config = Figment::new().merge(Env::raw()).extract()?;
-    let aws_config =
-        aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let database = Arc::new(tokio::sync::Mutex::new(
-        gt_postgres::connect(&config.postgres, &aws_config).await?,
-    ));
-    let domain: Arc<str> = config.media_domain.into();
-    run(service_fn(move |event: LambdaEvent<RenderEvent>| {
-        let database = database.clone();
-        let domain = domain.clone();
-        async move {
-            apply_event(&mut *database.lock().await, &domain, &event.payload)
-                .await
-        }
-    }))
+    let context = &gt_app::create_app_context::<Startup, Config>().await??;
+    run(service_fn(
+        move |event: LambdaEvent<RenderEvent>| async move {
+            apply_event(
+                &mut *context.database.lock().await,
+                &context.media_domain,
+                &event.payload,
+            )
+            .await
+        },
+    ))
     .await
 }
 
