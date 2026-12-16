@@ -26,6 +26,7 @@ members = [
   "render_job_status_handler",
   "youtube_connections",
   "render_pipeline",
+  "youtube_upload_pipeline",
 ]
 
 [workspace.package]

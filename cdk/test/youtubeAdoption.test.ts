@@ -38,6 +38,9 @@ test('GT delegates OAuth and upload access through separate connection functions
   const jobs = Object.values(template.findResources('AWS::Batch::JobDefinition'));
   const job = jobs.find(j => JSON.stringify(j.Properties.ContainerProperties.Image)
     .includes('/glowing-telegram/upload-video:release-tag'))!.Properties.ContainerProperties;
+  expect(job.Command).toEqual(['Ref::episode_id']);
+  expect(job.Environment).toContainEqual({ Name: 'EPISODE_TABLE_NAME', Value: expect.anything() });
+  expect(JSON.stringify(jobs)).not.toContain('--pipeline');
   expect(job.Environment).toContainEqual({ Name: 'YOUTUBE_CREDENTIALS_FUNCTION', Value: { Ref: credentials } });
   const grants = JSON.stringify(statements(job.JobRoleArn['Fn::GetAtt'][0]));
   expect(grants).toContain(credentials);

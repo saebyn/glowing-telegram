@@ -17,14 +17,12 @@ aws-sdk-lambda = { workspace = true }
 aws-config = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
-figment = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 reqwest = { workspace = true, features = ["stream", "json"] }
 gt_app = { workspace = true }
-types = { workspace = true }
+types = { workspace = true, features = ["dynamodb"] }
 tempfile = "3"
 
 [lints]
