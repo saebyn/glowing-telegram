@@ -57,10 +57,3 @@ pub fn valid_batch_job_id(value: &str) -> bool {
             byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
         })
 }
-
-pub fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .without_time()
-        .init();
-}

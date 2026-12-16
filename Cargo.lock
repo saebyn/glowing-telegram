@@ -3185,7 +3185,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-sdk-lambda",
- "figment",
+ "gt_app",
  "gt_postgres",
  "lambda_runtime",
  "serde",
@@ -3193,8 +3193,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3598,15 +3596,13 @@ name = "render_job_status_handler"
 version = "0.1.0"
 dependencies = [
  "aws-config",
- "figment",
+ "gt_app",
  "gt_postgres",
  "lambda_runtime",
  "serde",
  "serde_json",
  "tokio",
  "tokio-postgres",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -3619,13 +3615,12 @@ dependencies = [
  "aws-sdk-eventbridge",
  "aws-sdk-s3",
  "aws-sdk-sqs",
- "figment",
+ "gt_app",
  "lambda_runtime",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -5842,6 +5837,7 @@ dependencies = [
  "aws-sdk-secretsmanager",
  "base64 0.22.1",
  "chrono",
+ "gt_app",
  "lambda_runtime",
  "rand 0.8.8",
  "reqwest 0.13.5",
@@ -5852,7 +5848,6 @@ dependencies = [
  "subtle",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
