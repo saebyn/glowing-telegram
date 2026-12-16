@@ -1,6 +1,7 @@
 # Welcome to your CDK TypeScript project
 
-This is a blank project for CDK development with TypeScript.
+The CDK CLI requires Node.js 22 or newer. CI uses Node.js 24 for synthesis
+and deployment.
 
 The `cdk.json` file tells the CDK Toolkit how to execute your app.
 
