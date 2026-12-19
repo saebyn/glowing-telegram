@@ -69,6 +69,7 @@ impl Store for Memory {
             })
             .unwrap(),
         );
+        drop(items);
         Ok(next)
     }
 
@@ -151,7 +152,8 @@ impl Provider for Google {
     }
     async fn refresh(&self, _: &str) -> Result<Tokens> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
-        if let Some(failure) = *self.failure.lock().unwrap() {
+        let failure = *self.failure.lock().unwrap();
+        if let Some(failure) = failure {
             return Err(failure);
         }
         Ok(Tokens {
