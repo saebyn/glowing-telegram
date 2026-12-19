@@ -43,8 +43,8 @@ impl<S: Store, P: Provider> Service<S, P> {
         };
         let connection_id = existing_id.unwrap_or_else(Uuid::new_v4);
         let attempt_id = Uuid::new_v4();
-        let state = random_secret(32);
-        let verifier = random_secret(64);
+        let state = random_secret(32)?;
+        let verifier = random_secret(64)?;
         let authorization_url =
             self.provider.authorization_url(&state, &verifier).await?;
         let key = Key::new(owner, "AUTH", attempt_id);
