@@ -3,10 +3,10 @@ use uuid::Uuid;
 
 use crate::{
     contracts::{
-        AccessToken, Authorization, AuthorizationAttempt, Connection,
-        ConnectionPage, ConnectionRecord, Credentials, Fault, Lease,
-        Management, Request, Result, Status, now, timestamp, validate_owner,
-        validate_text,
+        AccessTokenResponse, AuthorizationAttempt, AuthorizationResponse,
+        Connection, ConnectionPage, ConnectionRecord, Credentials, Fault,
+        Lease, Management, Request, Result, Status, now, timestamp,
+        validate_owner, validate_text,
     },
     oauth::{Provider, digest, random_secret, required_scopes, state_matches},
     storage::{Key, Store, Stored},
@@ -34,7 +34,7 @@ impl<S: Store, P: Provider> Service<S, P> {
         &self,
         owner: &str,
         existing_id: Option<Uuid>,
-    ) -> Result<Authorization> {
+    ) -> Result<AuthorizationResponse> {
         let existing = match existing_id {
             Some(id) => Some(
                 self.connection(&Key::new(owner, "CONNECTION", id)).await?,
@@ -43,8 +43,8 @@ impl<S: Store, P: Provider> Service<S, P> {
         };
         let connection_id = existing_id.unwrap_or_else(Uuid::new_v4);
         let attempt_id = Uuid::new_v4();
-        let state = random_secret(32);
-        let verifier = random_secret(64);
+        let state = random_secret(32)?;
+        let verifier = random_secret(64)?;
         let authorization_url =
             self.provider.authorization_url(&state, &verifier).await?;
         let key = Key::new(owner, "AUTH", attempt_id);
@@ -59,7 +59,7 @@ impl<S: Store, P: Provider> Service<S, P> {
             consumed: false,
         };
         self.store.put(&key, &attempt, None, false).await?;
-        Ok(Authorization {
+        Ok(AuthorizationResponse {
             authorization_url,
             attempt_id,
             connection_id,
@@ -163,7 +163,7 @@ impl<S: Store, P: Provider> Service<S, P> {
                 .await
             {
                 Ok(_) => return Ok(record.public),
-                Err(Fault::Conflict) => continue,
+                Err(Fault::Conflict) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -187,14 +187,18 @@ impl<S: Store, P: Provider> Service<S, P> {
                 .await
             {
                 Ok(_) => return Ok(current.data.public),
-                Err(Fault::Conflict) => continue,
+                Err(Fault::Conflict) => {}
                 Err(error) => return Err(error),
             }
         }
         Err(Fault::Conflict)
     }
 
-    pub async fn access(&self, key: &Key, force: bool) -> Result<AccessToken> {
+    pub async fn access(
+        &self,
+        key: &Key,
+        force: bool,
+    ) -> Result<AccessTokenResponse> {
         let current = self.connection(key).await?;
         let mut record = current.data;
         match record.public.status {
@@ -225,7 +229,7 @@ impl<S: Store, P: Provider> Service<S, P> {
             if latest.data.public.revision != record.public.revision {
                 return Err(Fault::Conflict);
             }
-            return Ok(AccessToken {
+            return Ok(AccessTokenResponse {
                 access_token: token,
                 expires_at: timestamp(
                     record
@@ -281,7 +285,7 @@ impl<S: Store, P: Provider> Service<S, P> {
         &self,
         key: &Key,
         current: &ConnectionRecord,
-    ) -> Result<(ConnectionRecord, AccessToken)> {
+    ) -> Result<(ConnectionRecord, AccessTokenResponse)> {
         let refresh = self
             .store
             .decrypt(
@@ -312,7 +316,7 @@ impl<S: Store, P: Provider> Service<S, P> {
                 .await?,
         );
         updated.token_expires_at = Some(expires);
-        let response = AccessToken {
+        let response = AccessTokenResponse {
             access_token: tokens.access_token,
             expires_at: timestamp(expires),
             channel_id: current.public.channel_id.clone(),

@@ -17,16 +17,16 @@ aws-sdk-dynamodb = { workspace = true }
 aws-sdk-eventbridge = "1"
 aws-sdk-kms = "1"
 aws-sdk-secretsmanager = { workspace = true }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { workspace = true }
 gt_app = { workspace = true }
 lambda_runtime = { workspace = true }
-rand = "0.8"
+rand = "0.10"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_dynamo = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2"
 tokio = { workspace = true }
 tracing = { workspace = true }

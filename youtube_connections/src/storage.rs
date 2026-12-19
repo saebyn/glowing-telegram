@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use aws_sdk_dynamodb::{Client, types::AttributeValue};
+use aws_sdk_dynamodb::{
+    Client, operation::put_item::PutItemError, types::AttributeValue,
+};
 use aws_sdk_kms::{Client as KmsClient, primitives::Blob};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -158,10 +160,9 @@ impl Store for AwsStore {
             request = request.condition_expression("attribute_not_exists(pk)");
         }
         request.send().await.map_err(|error| {
-            if error
-                .as_service_error()
-                .is_some_and(|e| e.is_conditional_check_failed_exception())
-            {
+            if error.as_service_error().is_some_and(
+                PutItemError::is_conditional_check_failed_exception,
+            ) {
                 Fault::Conflict
             } else {
                 Fault::ServiceUnavailable

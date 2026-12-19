@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use aws_sdk_secretsmanager::Client as SecretsClient;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use reqwest::{Client, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -17,10 +17,12 @@ const SCOPES: [&str; 2] = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ];
 
-pub fn random_secret(length: usize) -> String {
+pub fn random_secret(length: usize) -> Result<String> {
     let mut bytes = vec![0; length];
-    OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| Fault::ServiceUnavailable)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub fn digest(value: &str) -> String {
@@ -265,11 +267,21 @@ mod tests {
     }
 
     #[test]
-    fn scope_and_state_validation() {
+    fn secrets_are_unpadded_url_safe_base64() -> Result<()> {
+        for length in [32, 64] {
+            let secret = random_secret(length)?;
+            assert_eq!(URL_SAFE_NO_PAD.decode(secret).unwrap().len(), length);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scope_and_state_validation() -> Result<()> {
         assert!(required_scopes(&SCOPES.join(" ")).is_ok());
         assert_eq!(required_scopes(SCOPES[0]), Err(Fault::InsufficientScopes));
-        let state = random_secret(32);
+        let state = random_secret(32)?;
         assert!(state_matches(&digest(&state), &state));
         assert!(!state_matches(&digest(&state), "incorrect"));
+        Ok(())
     }
 }

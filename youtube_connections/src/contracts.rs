@@ -146,7 +146,7 @@ impl ConnectionRecord {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Authorization {
+pub struct AuthorizationResponse {
     pub authorization_url: String,
     pub attempt_id: Uuid,
     pub connection_id: Uuid,
@@ -162,7 +162,7 @@ pub struct ConnectionPage {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccessToken {
+pub struct AccessTokenResponse {
     pub access_token: String,
     pub expires_at: String,
     pub channel_id: String,
@@ -191,7 +191,7 @@ pub fn validate_owner(value: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_text(value: &str) -> Result<()> {
+pub const fn validate_text(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 8192 {
         return Err(Fault::InvalidRequest);
     }
