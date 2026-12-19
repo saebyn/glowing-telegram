@@ -25,6 +25,10 @@ case $SERVICE in
     FUNCTION_NAME="AppStack-StreamIngestionSummarizeTranscriptionLamb-DvNQhxeKUk43"
     ECR_REPOSITORY="glowing-telegram/summarize-transcription-lambda"
     ;;
+  ingestion_state)
+    FUNCTION_NAME="${INGESTION_STATE_FUNCTION_NAME:?Set INGESTION_STATE_FUNCTION_NAME to the deployed ingestion state Lambda name}"
+    ECR_REPOSITORY="glowing-telegram/ingestion-state-lambda"
+    ;;
   embedding_service)
     FUNCTION_NAME=""
     ECR_REPOSITORY="glowing-telegram/embedding-service"

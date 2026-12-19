@@ -99,6 +99,7 @@ This repository contains these directories:
 1. `ai_chat_lambda` - OpenAI API wrapper for chat completion
 1. `chat_processor_lambda` - Processes Twitch chat messages from SQS queue
 1. `crud_api` - RESTful API for DynamoDB CRUD operations with user-scoped access control
+1. `ingestion_state` - Direct-invocation host adapter for reading transcriptions and persisting complete summaries in DynamoDB
 1. `media_lambda` - Handles media-related operations
 1. `summarize_transcription` - Episode summarization using OpenAI's API
 1. `twitch_lambda` - Twitch authentication and EventSub webhook handling
@@ -116,6 +117,7 @@ This repository contains these directories:
 1. `gt_app` - Common application utilities
 1. `gt_axum` - Shared Axum web framework components
 1. `gt_ffmpeg` - FFmpeg interaction library
+1. [gt_ingestion_state](gt_ingestion_state/README.md) - Storage-independent ingestion state contracts and a typed synchronous Lambda client
 1. `gt_secrets` - AWS Secrets Manager integration
 1. `types` - Shared types generated from JSON schemas (used by both backend and frontend)
 
@@ -294,6 +296,7 @@ All services are built as container images:
 - `chat-processor-lambda` - Twitch chat message processing
 - `crud-api` - DynamoDB CRUD API with user scoping
 - `embedding-service` - Vector embeddings with Aurora/pgvector
+- `ingestion-state-lambda` - Transcription retrieval and summary persistence for ingestion workers
 - `media-lambda` - Media operations handler
 - `render-job` - Video rendering pipeline
 - `summarize-transcription` - AI-powered summarization
@@ -316,6 +319,10 @@ IMAGE_TAG=v1.2.3 docker buildx bake -f docker-bake.hcl -f docker-bake.override.h
 # Build a specific image
 docker buildx bake -f docker-bake.hcl crud_api
 ```
+
+For an individual redeployment with `scripts/push_image.sh ingestion_state`, set
+`INGESTION_STATE_FUNCTION_NAME` to the deployed Lambda's function name, along with
+the script's existing `AWS_ACCOUNT_ID` and `AWS_REGION` settings.
 
 #### Manual CDK Deployment
 

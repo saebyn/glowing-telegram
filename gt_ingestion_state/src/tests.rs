@@ -1,0 +1,403 @@
+use std::time::Duration;
+
+use aws_sdk_lambda::config::{
+    BehaviorVersion, Credentials, Region, retry::RetryConfig,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+    time::timeout,
+};
+
+use super::*;
+
+const FUNCTION_ARN: &str =
+    "arn:aws:lambda:us-east-1:123456789012:function:host-ingestion-state";
+
+fn summary() -> SummarizationOutput {
+    SummarizationOutput {
+        summary_context: "Context for the next recording".to_owned(),
+        summary_main_discussion: "Building the first defense".to_owned(),
+        title: "First defense".to_owned(),
+        keywords: vec!["game development".to_owned(), "defense".to_owned()],
+        highlights: vec![SummaryHighlight {
+            timestamp_start: 1.25,
+            timestamp_end: 12.5,
+            description: "A working defense".to_owned(),
+            reasoning: "The goal of this recording".to_owned(),
+        }],
+        attentions: vec![SummaryHighlight {
+            timestamp_start: 15.0,
+            timestamp_end: 17.5,
+            description: "Check the audio".to_owned(),
+            reasoning: "A possible interruption".to_owned(),
+        }],
+        transcription_errors: vec![SummaryTranscriptionError {
+            timestamp_start: 18.75,
+            description: "Possible incorrect name".to_owned(),
+            reasoning: "Context suggests a different spelling".to_owned(),
+        }],
+    }
+}
+
+struct CapturedRequest {
+    headers: String,
+    body: Value,
+}
+
+fn client_for_endpoint(endpoint: String) -> Client {
+    let config = aws_sdk_lambda::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(
+            "test-access-key",
+            "test-secret-key",
+            None,
+            None,
+            "test",
+        ))
+        .retry_config(RetryConfig::disabled())
+        .endpoint_url(endpoint)
+        .build();
+    Client::new(aws_sdk_lambda::Client::from_conf(config), FUNCTION_ARN)
+}
+
+/// Exercise SDK serialization and response parsing without contacting AWS.
+async fn mock_lambda(
+    status: u16,
+    extra_headers: &str,
+    body: &str,
+) -> (Client, JoinHandle<CapturedRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let response = format!(
+        "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{extra_headers}\r\n{body}",
+        body.len()
+    );
+    let server = tokio::spawn(async move {
+        timeout(Duration::from_secs(10), async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let (header_end, content_length) = loop {
+                let mut buffer = [0_u8; 4096];
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "SDK closed before sending request headers");
+                received.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = received
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                {
+                    let headers =
+                        String::from_utf8_lossy(&received[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length").then(
+                                || value.trim().parse::<usize>().unwrap(),
+                            )
+                        })
+                        .expect("SDK request should have content-length");
+                    break (header_end + 4, content_length);
+                }
+            };
+            while received.len() < header_end + content_length {
+                let mut buffer = [0_u8; 4096];
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "SDK closed before sending request payload");
+                received.extend_from_slice(&buffer[..read]);
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+            CapturedRequest {
+                headers: String::from_utf8(received[..header_end].to_vec())
+                    .unwrap(),
+                body: serde_json::from_slice(
+                    &received[header_end..header_end + content_length],
+                )
+                .unwrap(),
+            }
+        })
+        .await
+        .expect("local Lambda stub timed out")
+    });
+    (client_for_endpoint(endpoint), server)
+}
+
+fn output(body: &str) -> InvokeOutput {
+    InvokeOutput::builder()
+        .status_code(200)
+        .payload(Blob::new(body))
+        .build()
+}
+
+#[test]
+fn request_and_response_wire_contracts_round_trip() {
+    let read = json!({
+        "operation": "get_transcription",
+        "recording_id": "folder/recording.mp4",
+    });
+    let request: Request = serde_json::from_value(read.clone()).unwrap();
+    assert_eq!(
+        request,
+        Request::GetTranscription {
+            recording_id: "folder/recording.mp4".to_owned(),
+        }
+    );
+    assert_eq!(serde_json::to_value(request).unwrap(), read);
+
+    let write = json!({
+        "operation": "save_summary",
+        "recording_id": "folder/recording.mp4",
+        "summary": summary(),
+    });
+    let request: Request = serde_json::from_value(write.clone()).unwrap();
+    assert_eq!(
+        request,
+        Request::SaveSummary {
+            recording_id: "folder/recording.mp4".to_owned(),
+            summary: summary(),
+        }
+    );
+    assert_eq!(serde_json::to_value(request).unwrap(), write);
+    assert_eq!(
+        serde_json::to_value(Response::SaveSummary {}).unwrap(),
+        json!({"operation": "save_summary"})
+    );
+}
+
+#[test]
+fn unknown_operations_and_incomplete_requests_are_rejected() {
+    for request in [
+        json!({"operation": "delete_recording", "recording_id": "r1"}),
+        json!({"operation": "get_transcription"}),
+        json!({"operation": "save_summary", "recording_id": "r1"}),
+        json!({"operation": "save_summary", "recording_id": "r1", "summary": {"title": "partial"}}),
+    ] {
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+}
+
+#[tokio::test]
+async fn retrieves_segments_through_synchronous_lambda_invocation() {
+    let segments = vec![TranscriptionSegment {
+        start: 0.25,
+        end: 1.5,
+        text: "Hello from the recording".to_owned(),
+    }];
+    let response =
+        json!({"operation":"get_transcription", "segments": segments});
+    let (client, server) = mock_lambda(200, "", &response.to_string()).await;
+
+    assert_eq!(
+        client
+            .get_transcription("folder/recording.mp4")
+            .await
+            .unwrap(),
+        segments
+    );
+    let request = server.await.unwrap();
+    assert!(request.headers.starts_with("POST /2015-03-31/functions/"));
+    assert!(request.headers.contains("host-ingestion-state/invocations"));
+    assert!(
+        request
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-amz-invocation-type: requestresponse\r\n")
+    );
+    assert_eq!(
+        request.body,
+        json!({"operation":"get_transcription", "recording_id":"folder/recording.mp4"})
+    );
+}
+
+#[tokio::test]
+async fn saves_every_summary_field_and_requires_persistence_acknowledgement() {
+    let (client, server) =
+        mock_lambda(200, "", r#"{"operation":"save_summary"}"#).await;
+
+    client
+        .save_summary("recording-1", &summary())
+        .await
+        .unwrap();
+
+    let request = server.await.unwrap();
+    assert!(
+        request
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-amz-invocation-type: requestresponse\r\n")
+    );
+    assert_eq!(
+        request.body,
+        json!({"operation":"save_summary", "recording_id":"recording-1", "summary":summary()})
+    );
+}
+
+#[tokio::test]
+async fn rejects_function_error_even_when_http_status_and_body_look_successful()
+ {
+    let (client, server) = mock_lambda(
+        200,
+        "x-amz-function-error: Unhandled\r\n",
+        r#"{"operation":"save_summary"}"#,
+    )
+    .await;
+
+    assert!(matches!(
+        client.save_summary("recording-1", &summary()).await,
+        Err(Error::Function {
+            diagnostic: None,
+            ..
+        })
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn retains_host_diagnostic_from_a_failed_handler() {
+    let (client, server) = mock_lambda(
+        200,
+        "x-amz-function-error: Unhandled\r\n",
+        r#"{"errorType":"ItemNotFound","errorMessage":"Transcription not found"}"#,
+    )
+    .await;
+
+    match client.get_transcription("recording-1").await {
+        Err(Error::Function { kind, diagnostic }) => {
+            assert_eq!(kind, "Unhandled");
+            assert_eq!(
+                diagnostic.unwrap(),
+                FunctionDiagnostic {
+                    error_type: "ItemNotFound".to_owned(),
+                    error_message: "Transcription not found".to_owned(),
+                }
+            );
+        }
+        other => panic!("expected handler failure, got {other:?}"),
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_responses_for_the_wrong_operation() {
+    let (client, server) =
+        mock_lambda(200, "", r#"{"operation":"save_summary"}"#).await;
+    assert!(matches!(
+        client.get_transcription("recording-1").await,
+        Err(Error::UnexpectedResponse {
+            expected: "get_transcription",
+            actual: "save_summary",
+        })
+    ));
+    server.await.unwrap();
+
+    let (client, server) = mock_lambda(
+        200,
+        "",
+        r#"{"operation":"get_transcription","segments":[]}"#,
+    )
+    .await;
+    assert!(matches!(
+        client.save_summary("recording-1", &summary()).await,
+        Err(Error::UnexpectedResponse {
+            expected: "save_summary",
+            actual: "get_transcription",
+        })
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_lambda_service_failure() {
+    let (client, server) = mock_lambda(
+        403,
+        "x-amzn-errortype: AccessDeniedException\r\n",
+        r#"{"message":"not authorized to invoke this function"}"#,
+    )
+    .await;
+    assert!(matches!(
+        client.get_transcription("recording-1").await,
+        Err(Error::Invocation(_))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_transport_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let client = client_for_endpoint(endpoint);
+    let result = timeout(
+        Duration::from_secs(10),
+        client.get_transcription("recording-1"),
+    )
+    .await
+    .expect("connection failure should return promptly");
+    assert!(matches!(result, Err(Error::Invocation(_))));
+}
+
+#[test]
+fn rejects_missing_and_empty_payloads() {
+    for response in
+        [InvokeOutput::builder().status_code(200).build(), output("")]
+    {
+        assert!(matches!(
+            decode_response(&response),
+            Err(Error::MissingPayload)
+        ));
+    }
+}
+
+#[test]
+fn rejects_malformed_or_incomplete_response_payloads() {
+    for body in [
+        "not json",
+        "null",
+        r#"{"operation":"unknown"}"#,
+        r#"{"operation":"get_transcription"}"#,
+        r#"{"operation":"get_transcription","segments":[{"start":0.0,"end":1.0}]}"#,
+    ] {
+        assert!(matches!(
+            decode_response(&output(body)),
+            Err(Error::Deserialization(_))
+        ));
+    }
+}
+
+#[test]
+fn rejects_asynchronous_acceptance_and_preserves_function_errors_without_payloads()
+ {
+    let response = InvokeOutput::builder()
+        .status_code(202)
+        .payload(Blob::new(r#"{"operation":"save_summary"}"#))
+        .build();
+    assert!(matches!(
+        decode_response(&response),
+        Err(Error::UnexpectedStatus(202))
+    ));
+    let response = InvokeOutput::builder()
+        .status_code(200)
+        .function_error("Unhandled")
+        .build();
+    assert!(matches!(
+        decode_response(&response),
+        Err(Error::Function {
+            diagnostic: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn accepts_an_empty_transcription() {
+    assert_eq!(
+        decode_response(&output(
+            r#"{"operation":"get_transcription","segments":[]}"#,
+        ))
+        .unwrap(),
+        Response::GetTranscription { segments: vec![] }
+    );
+}

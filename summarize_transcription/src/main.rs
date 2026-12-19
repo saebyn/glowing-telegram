@@ -1,9 +1,10 @@
 /**
  * This is the main entrypoint for the `summarize_transcription` lambda function.
  *
- * The function is responsible for summarizing the transcription of an audio file using the `OpenAI` API and saving the result to `DynamoDB`.
+ * The function summarizes an audio transcription using the `OpenAI` API and
+ * persists the result through the host's ingestion state Lambda.
  */
-use aws_sdk_dynamodb::types::AttributeValue;
+use gt_ingestion_state::{SummarizationOutput, TranscriptionSegment};
 use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use openai_dive::v1::error::APIError;
 use openai_dive::v1::resources::shared::FinishReason::StopSequenceReached;
@@ -22,16 +23,9 @@ const RESPONSE_JSON_SCHEMA: &str = include_str!("response_json_schema.json");
 #[derive(Debug, Deserialize)]
 struct Config {
     openai_secret_arn: String,
-    metadata_table_name: String,
+    ingestion_state_function_arn: String,
     openai_model: String,
     openai_instructions: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct TranscriptionSegment {
-    start: f64,
-    end: f64,
-    text: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -41,38 +35,69 @@ struct Request {
     summarization_context: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Response {
     transcription_context: String,
     summarization_context: String,
 }
 
 #[derive(Debug)]
-struct ErrorResponse(&'static str, &'static str);
+struct ErrorResponse {
+    error_type: String,
+    error_message: String,
+}
+
+impl ErrorResponse {
+    fn new(error_type: &str, error_message: &str) -> Self {
+        Self {
+            error_type: error_type.to_owned(),
+            error_message: error_message.to_owned(),
+        }
+    }
+}
+
+impl From<gt_ingestion_state::Error> for ErrorResponse {
+    fn from(error: gt_ingestion_state::Error) -> Self {
+        tracing::error!(?error, "Ingestion state request failed");
+        match error {
+            gt_ingestion_state::Error::Function {
+                diagnostic: Some(diagnostic),
+                ..
+            } => Self {
+                error_type: diagnostic.error_type,
+                error_message: diagnostic.error_message,
+            },
+            _ => Self::new("ServerError", "Ingestion state request failed"),
+        }
+    }
+}
 
 impl From<ErrorResponse> for Diagnostic {
     fn from(error: ErrorResponse) -> Self {
         Self {
-            error_type: error.0.to_string(),
-            error_message: error.1.to_string(),
+            error_type: error.error_type,
+            error_message: error.error_message,
         }
     }
 }
 
 #[derive(Debug)]
 struct AppContext {
-    dynamodb: aws_sdk_dynamodb::Client,
+    ingestion_state: gt_ingestion_state::Client,
     secrets_manager: aws_sdk_secretsmanager::Client,
     config: Config,
 }
 
 impl gt_app::ContextProvider<Config> for AppContext {
     async fn new(config: Config, aws_config: aws_config::SdkConfig) -> Self {
-        let dynamodb = aws_sdk_dynamodb::Client::new(&aws_config);
+        let ingestion_state = gt_ingestion_state::Client::new(
+            aws_sdk_lambda::Client::new(&aws_config),
+            config.ingestion_state_function_arn.clone(),
+        );
         let secrets_manager = aws_sdk_secretsmanager::Client::new(&aws_config);
 
         Self {
-            dynamodb,
+            ingestion_state,
             secrets_manager,
             config,
         }
@@ -83,42 +108,6 @@ impl gt_app::ContextProvider<Config> for AppContext {
 struct SummarizationInput {
     transcription: Vec<TranscriptionSegment>,
     summarization_context: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct SummaryHighlight {
-    timestamp_start: f64,
-    timestamp_end: f64,
-    description: String,
-    reasoning: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct SummaryTranscriptionError {
-    timestamp_start: f64,
-    description: String,
-    reasoning: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct SummarizationOutput {
-    summary_context: String,
-    summary_main_discussion: String,
-    title: String,
-    keywords: Vec<String>,
-    highlights: Vec<SummaryHighlight>,
-    attentions: Vec<SummaryHighlight>,
-    transcription_errors: Vec<SummaryTranscriptionError>,
-}
-
-impl TryFrom<SummarizationOutput> for AttributeValue {
-    type Error = serde_json::Error;
-
-    fn try_from(output: SummarizationOutput) -> Result<Self, Self::Error> {
-        let json = serde_json::to_value(output)?;
-
-        Ok(types::utils::convert_json_to_attribute_value(json))
-    }
 }
 
 #[tokio::main]
@@ -138,28 +127,35 @@ async fn handler(
     app_context: &AppContext,
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
-    let payload = event.payload;
+    summarize(app_context, event.payload, Client::new).await
+}
+
+async fn summarize(
+    app_context: &AppContext,
+    payload: Request,
+    create_openai_client: impl FnOnce(String) -> Client + Send,
+) -> Result<Response, ErrorResponse> {
     let config = &app_context.config;
 
-    let transcription = retrieve_transcription(
-        &app_context.dynamodb,
-        payload.input_key.clone(),
-        config,
-    )
-    .await?;
+    let transcription = app_context
+        .ingestion_state
+        .get_transcription(&payload.input_key)
+        .await?;
 
     // Get the openai api key from secrets manager
     let openai_secret = fetch_openai_secret(app_context).await?;
 
     // Call the openai api with the transcription result and summarization_context
-    let openai_client = Client::new(openai_secret);
+    let openai_client = create_openai_client(openai_secret);
 
     // Parse the JSON schema from the embedded file
     let json_schema: JsonSchema = serde_json::from_str(RESPONSE_JSON_SCHEMA)
-        .or(Err(ErrorResponse(
-        "InvalidResponseSchema",
-        "Invalid response schema from OpenAI",
-    )))?;
+        .map_err(|_| {
+        ErrorResponse::new(
+            "InvalidResponseSchema",
+            "Invalid response schema from OpenAI",
+        )
+    })?;
 
     let parameters = ChatCompletionParametersBuilder::default()
         .model(config.openai_model.clone())
@@ -182,28 +178,33 @@ async fn handler(
                         transcription,
                         summarization_context: payload.summarization_context,
                     })
-                    .or(Err(ErrorResponse(
-                        "InvalidInput",
-                        "Invalid input for summarization task",
-                    )))?,
+                    .map_err(|_| {
+                        ErrorResponse::new(
+                            "InvalidInput",
+                            "Invalid input for summarization task",
+                        )
+                    })?,
                 ),
             },
         ])
         .build()
-        .or(Err(ErrorResponse(
+        .map_err(|_| ErrorResponse::new(
             "InvalidInput",
             "Invalid input for summarization task parameters: cannot build parameters",
-        )))?;
+        ))?;
 
     let response = match openai_client.chat().create(parameters).await {
         Ok(response) => response,
         Err(APIError::RateLimitError(message)) => {
             tracing::warn!("Rate limit reached: {}", message);
-            return Err(ErrorResponse("RateLimitError", "Rate limit reached"));
+            return Err(ErrorResponse::new(
+                "RateLimitError",
+                "Rate limit reached",
+            ));
         }
         Err(err) => {
             tracing::error!("Failed to complete chat: {:?}", err);
-            return Err(ErrorResponse(
+            return Err(ErrorResponse::new(
                 "ServerError",
                 "Failed to call OpenAI API",
             ));
@@ -211,10 +212,9 @@ async fn handler(
     };
 
     // Check that we got a choice from the openai api
-    let choice = response.choices.into_iter().next().ok_or(ErrorResponse(
-        "InvalidResponse",
-        "Invalid response from OpenAI",
-    ))?;
+    let choice = response.choices.into_iter().next().ok_or_else(|| {
+        ErrorResponse::new("InvalidResponse", "Invalid response from OpenAI")
+    })?;
 
     // Check that the finish_reason is StopSequenceReached
     assert_eq!(choice.finish_reason.unwrap(), StopSequenceReached);
@@ -225,7 +225,7 @@ async fn handler(
         ..
     } = choice.message
     else {
-        return Err(ErrorResponse(
+        return Err(ErrorResponse::new(
             "InvalidResponse",
             "Invalid response from OpenAI",
         ));
@@ -233,58 +233,24 @@ async fn handler(
 
     // Parse the result as a SummarizationOutput
     let result =
-        serde_json::from_str::<SummarizationOutput>(&text).or(Err(
-            ErrorResponse("InvalidResponse", "Invalid response from OpenAI"),
-        ))?;
+        serde_json::from_str::<SummarizationOutput>(&text).map_err(|_| {
+            ErrorResponse::new(
+                "InvalidResponse",
+                "Invalid response from OpenAI",
+            )
+        })?;
 
     let summarization_context = result.summary_context.clone();
 
-    update_transcription_summary(app_context, &payload.input_key, result)
+    app_context
+        .ingestion_state
+        .save_summary(&payload.input_key, &result)
         .await?;
 
     Ok(Response {
         summarization_context,
         transcription_context: payload.transcription_context,
     })
-}
-
-async fn retrieve_transcription(
-    dynamodb_client: &aws_sdk_dynamodb::Client,
-    key: String,
-    config: &Config,
-) -> Result<Vec<TranscriptionSegment>, ErrorResponse> {
-    let video_clip_record = dynamodb_client
-        .get_item()
-        .table_name(&config.metadata_table_name)
-        .key("key", AttributeValue::S(key))
-        .send()
-        .await
-        .or(Err(ErrorResponse("ItemNotFound", "Video clip not found")))?
-        .item
-        .ok_or(ErrorResponse("ItemNotFound", "Video clip not found"))?;
-
-    let transcription = video_clip_record
-        .get("transcription")
-        .ok_or(ErrorResponse("ItemNotFound", "Transcription not found"))?
-        .clone();
-
-    let transcription_segments = transcription
-        .as_m()
-        .map_err(|_| {
-            ErrorResponse("InvalidInput", "Invalid transcription format")
-        })?
-        .get("segments")
-        .ok_or(ErrorResponse(
-            "InvalidInput",
-            "Invalid transcription format",
-        ))?
-        .clone();
-
-    let transcription: Vec<TranscriptionSegment> =
-        serde_dynamo::from_attribute_value(transcription_segments)
-            .or(Err(ErrorResponse("InvalidInput", "Invalid transcription")))?;
-
-    Ok(transcription)
 }
 
 async fn fetch_openai_secret(
@@ -296,42 +262,13 @@ async fn fetch_openai_secret(
         .secret_id(&shared_resources.config.openai_secret_arn)
         .send()
         .await
-        .or(Err(ErrorResponse("SecretNotFound", "Secret not found")))?
+        .map_err(|_| ErrorResponse::new("SecretNotFound", "Secret not found"))?
         .secret_string
-        .ok_or(ErrorResponse("SecretNotFound", "Secret not found"))?;
+        .ok_or_else(|| {
+            ErrorResponse::new("SecretNotFound", "Secret not found")
+        })?;
     Ok(openai_secret)
 }
 
-async fn update_transcription_summary(
-    app_context: &AppContext,
-    input_key: &str,
-    result: SummarizationOutput,
-) -> Result<(), ErrorResponse> {
-    let result = result.try_into().or(Err(ErrorResponse(
-        "InvalidResponse",
-        "Invalid response from OpenAI",
-    )))?;
-
-    app_context
-        .dynamodb
-        .update_item()
-        .table_name(&app_context.config.metadata_table_name)
-        .key("key", AttributeValue::S(input_key.to_string()))
-        .update_expression("SET #summary = :summary")
-        .expression_attribute_names("#summary", "summary")
-        .expression_attribute_values(":summary", result)
-        .send()
-        .await
-        .inspect_err(|err| {
-            tracing::error!(
-                "Failed to update the summary in DynamoDB: {:?}",
-                err
-            );
-        })
-        .or(Err(ErrorResponse(
-            "ServerError",
-            "Failed to update the summary in DynamoDB",
-        )))?;
-
-    Ok(())
-}
+#[cfg(test)]
+mod tests;

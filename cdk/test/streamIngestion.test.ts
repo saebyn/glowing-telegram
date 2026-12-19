@@ -1,0 +1,161 @@
+import * as cdk from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import * as batch from 'aws-cdk-lib/aws-batch';
+import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+import RepoStack from '../lib/repoStack';
+import StreamIngestionConstruct from '../lib/streamIngestion';
+import TaskMonitoringConstruct from '../lib/taskMonitoring';
+
+function synthesizeIngestion(): Template {
+  const app = new cdk.App({ context: require('../cdk.json').context });
+  const stack = new cdk.Stack(app, 'StreamIngestionTest');
+  const table = (id: string, name: string) =>
+    dynamodb.Table.fromTableName(stack, id, name);
+  const queue = (name: string) => batch.JobQueue.fromJobQueueArn(
+    stack,
+    `${name}Queue`,
+    stack.formatArn({ service: 'batch', resource: 'job-queue', resourceName: name }),
+  );
+  const job = (name: string) => batch.EcsJobDefinition.fromJobDefinitionArn(
+    stack,
+    `${name}Job`,
+    stack.formatArn({ service: 'batch', resource: 'job-definition', resourceName: `${name}:1` }),
+  );
+
+  new StreamIngestionConstruct(stack, 'Ingestion', {
+    taskMonitoring: new TaskMonitoringConstruct(stack, 'Monitoring', {
+      tasksTable: table('Tasks', 'ingestion-tasks'),
+    }),
+    audioTranscriberJob: job('audio'),
+    videoIngesterJob: job('video'),
+    embeddingServiceJob: job('embedding'),
+    cpuBatchJobQueue: queue('cpu'),
+    gpuBatchJobQueue: queue('gpu'),
+    videoMetadataTable: table('Metadata', 'video-metadata'),
+    streamsTable: table('Streams', 'streams'),
+    videoArchive: s3.Bucket.fromBucketName(stack, 'Archive', 'video-archive'),
+    openaiSecret: secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
+      service: 'secretsmanager', resource: 'secret', resourceName: 'openai-AbCdEf',
+    })),
+    mediaDistribution: new cloudfront.Distribution(stack, 'Media', {
+      defaultBehavior: { origin: new origins.HttpOrigin('media.example.com') },
+    }),
+    tagOrDigest: 'test-tag',
+  });
+  return Template.fromStack(stack);
+}
+
+function ingestionFunctions(template: Template) {
+  const state = template.getResourceId('AWS::Lambda::Function', {
+    Properties: { Environment: { Variables: { METADATA_TABLE_NAME: 'video-metadata' } } },
+  });
+  const summary = template.getResourceId('AWS::Lambda::Function', {
+    Properties: { Environment: { Variables: { INGESTION_STATE_FUNCTION_ARN: { 'Fn::GetAtt': [state, 'Arn'] } } } },
+  });
+  return { state, summary };
+}
+
+function statementsFor(template: Template, functionId: string) {
+  const functions = template.findResources('AWS::Lambda::Function');
+  const roleId = functions[functionId].Properties.Role['Fn::GetAtt'][0];
+  return Object.values(template.findResources('AWS::IAM::Policy'))
+    .filter(policy => policy.Properties.Roles.some((role: { Ref: string }) => role.Ref === roleId))
+    .flatMap(policy => policy.Properties.PolicyDocument.Statement);
+}
+
+test('configures the state Lambda and passes its ARN to the summarizer', () => {
+  const template = synthesizeIngestion();
+  const { state, summary } = ingestionFunctions(template);
+  const functions = template.findResources('AWS::Lambda::Function');
+
+  expect(JSON.stringify(functions[state].Properties.Code))
+    .toContain('/glowing-telegram/ingestion-state-lambda:test-tag');
+  expect(JSON.stringify(functions[summary].Properties.Code))
+    .toContain('/glowing-telegram/summarize-transcription-lambda:test-tag');
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    PackageType: 'Image',
+    Timeout: 60,
+    Environment: { Variables: {
+      METADATA_TABLE_NAME: 'video-metadata',
+      OPENAI_SECRET_ARN: Match.absent(),
+      RUST_LOG: 'info',
+    } },
+  });
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    PackageType: 'Image',
+    Timeout: 900,
+    Environment: { Variables: {
+      INGESTION_STATE_FUNCTION_ARN: { 'Fn::GetAtt': [state, 'Arn'] },
+      METADATA_TABLE_NAME: Match.absent(),
+      OPENAI_SECRET_ARN: Match.anyValue(),
+      OPENAI_MODEL: 'gpt-6-luna',
+      OPENAI_INSTRUCTIONS: Match.anyValue(),
+    } },
+  });
+});
+
+test('moves DynamoDB access to the state Lambda and scopes the summarizer invoke grant', () => {
+  const template = synthesizeIngestion();
+  const { state, summary } = ingestionFunctions(template);
+  const stateStatements = statementsFor(template, state);
+  const summaryStatements = statementsFor(template, summary);
+  const stateGrants = JSON.stringify(stateStatements);
+  const summaryGrants = JSON.stringify(summaryStatements);
+
+  expect(stateGrants).toContain('dynamodb:GetItem');
+  expect(stateGrants).toContain('dynamodb:UpdateItem');
+  expect(stateGrants).toContain('table/video-metadata');
+  expect(stateGrants).not.toContain('table/streams');
+  expect(stateGrants).not.toContain('secretsmanager:');
+  expect(summaryGrants).not.toContain('dynamodb:');
+  expect(summaryGrants).not.toContain('table/video-metadata');
+  expect(summaryGrants).toContain('secretsmanager:GetSecretValue');
+  const invokeStatements = summaryStatements.filter(statement =>
+    [statement.Action].flat().includes('lambda:InvokeFunction'));
+  expect(invokeStatements).toHaveLength(1);
+  expect([invokeStatements[0].Resource].flat()).toContainEqual({
+    'Fn::GetAtt': [state, 'Arn'],
+  });
+  for (const resource of [invokeStatements[0].Resource].flat()) {
+    expect(JSON.stringify(resource)).toContain(state);
+  }
+});
+
+test('preserves the summarization Step Functions contract without routing state operations through it', () => {
+  const template = synthesizeIngestion();
+  const { state } = ingestionFunctions(template);
+  const machines = template.findResources('AWS::StepFunctions::StateMachine');
+  const definitionString = Object.values(machines)[0].Properties.DefinitionString;
+  expect(JSON.stringify(definitionString)).not.toContain(state);
+  const definition = JSON.parse(definitionString['Fn::Join'][1]
+    .map((part: unknown) => typeof part === 'string' ? part : 'resource-token')
+    .join(''));
+  const task = definition.States['Summarize Transcription'];
+  expect(task.Parameters.Payload).toEqual({
+    'input_key.$': '$.dynamodb.Item.key.S',
+    'transcription_context.$': '$.context.transcription',
+    'summarization_context.$': '$.context.summarization',
+  });
+  expect(task.ResultSelector).toEqual({
+    'summarization.$': '$.Payload.summarization_context',
+    'transcription.$': '$.Payload.transcription_context',
+  });
+  expect(task.ResultPath).toBe('$.context');
+});
+
+test('provisions the ingestion state image repository through the existing RepoStack', () => {
+  const app = new cdk.App();
+  const dependencies = new cdk.Stack(app, 'Dependencies');
+  const stack = new RepoStack(app, 'Repos', {
+    frontendAssetBucket: new s3.Bucket(dependencies, 'Frontend'),
+    environmentName: 'unit-testing',
+    githubOwner: 'saebyn',
+  });
+  Template.fromStack(stack).hasResourceProperties('AWS::ECR::Repository', {
+    RepositoryName: 'glowing-telegram/ingestion-state-lambda',
+  });
+});

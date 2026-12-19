@@ -1996,6 +1996,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gt_ingestion_state"
+version = "0.1.0"
+dependencies = [
+ "aws-sdk-lambda",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "gt_postgres"
 version = "0.1.0"
 dependencies = [
@@ -2576,6 +2587,23 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "types",
+]
+
+[[package]]
+name = "ingestion_state"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-dynamodb",
+ "gt_app",
+ "gt_ingestion_state",
+ "lambda_runtime",
+ "serde",
+ "serde_dynamo",
+ "serde_json",
+ "tokio",
+ "tracing",
  "types",
 ]
 
@@ -4358,18 +4386,18 @@ name = "summarize_transcription"
 version = "0.1.0"
 dependencies = [
  "aws-config",
- "aws-sdk-dynamodb",
+ "aws-sdk-lambda",
  "aws-sdk-secretsmanager",
  "gt_app",
+ "gt_ingestion_state",
  "lambda_runtime",
  "openai_dive",
+ "reqwest 0.12.28",
  "serde",
- "serde_dynamo",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "types",
 ]
 
 [[package]]

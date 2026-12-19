@@ -12,9 +12,8 @@ categories = ["web-programming"]
 
 [dependencies]
 aws-config = { workspace = true }
-aws-sdk-dynamodb = { workspace = true }
+aws-sdk-lambda = { workspace = true }
 aws-sdk-secretsmanager = { workspace = true }
-serde_dynamo = { workspace = true }
 openai_dive = { workspace = true }
 lambda_runtime = { workspace = true }
 serde = { workspace = true }
@@ -22,8 +21,12 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-types = { workspace = true, features = ["dynamodb"] }
 gt_app = { path = "../gt_app" }
+gt_ingestion_state = { workspace = true }
+
+[dev-dependencies]
+# Match openai_dive's client for local HTTP integration tests.
+reqwest = { version = "0.12", default-features = false }
 
 [lints]
 workspace = true

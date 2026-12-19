@@ -71,6 +71,12 @@ target "render_pipeline_reporter" {
   ]
 }
 
+target "ingestion_state" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/ingestion-state-lambda:${IMAGE_TAG}"
+  ]
+}
+
 target "summarize_transcription" {
   tags = [
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/summarize-transcription-lambda:${IMAGE_TAG}"
