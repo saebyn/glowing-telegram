@@ -1,0 +1,23 @@
+[package]
+name = "gt_ingestion_state"
+version = "0.1.0"
+edition = "2024"
+description = "Typed contracts and Lambda client for host-provided ingestion state"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+aws-sdk-lambda = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

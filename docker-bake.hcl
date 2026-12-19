@@ -9,6 +9,7 @@ group "all" {
     "crud_api",
     "embedding_service",
     "ingestion_management_lambda",
+    "ingestion_state",
     "media_lambda",
     "render_job",
     "render_job_new",
@@ -38,6 +39,7 @@ group "batch1" {
     "crud_api", 
     "embedding_service",
     "ingestion_management_lambda",
+    "ingestion_state",
     "pipeline",
     "render_job_status_handler",
     "render_pipeline_start",
@@ -106,6 +108,13 @@ target "ingestion_management_lambda" {
   context = "."
   target = "ingestion_management_lambda"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/ingestion-management-lambda:latest"]
+}
+
+target "ingestion_state" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "ingestion_state"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/ingestion-state-lambda:latest"]
 }
 
 target "media_lambda" {

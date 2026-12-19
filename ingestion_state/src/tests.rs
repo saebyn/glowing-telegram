@@ -1,0 +1,347 @@
+use super::*;
+use aws_sdk_dynamodb::config::{
+    BehaviorVersion, Credentials, Region, retry::RetryConfig,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
+
+const RECORDING_ID: &str = "recordings/session-1/part-2.mp4";
+
+struct CapturedRequest {
+    headers: String,
+    body: Value,
+}
+
+/// Exercise the real AWS serializer against a local fake DynamoDB endpoint.
+/// No AWS configuration, credentials, or running DynamoDB service is needed.
+async fn mock_dynamodb(
+    status: &'static str,
+    response: Value,
+) -> (AppContext, JoinHandle<CapturedRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let response = response.to_string();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let (headers, body_start, content_length) = loop {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0, "request ended before its headers");
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(end) =
+                request.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers =
+                    String::from_utf8(request[..end].to_vec()).unwrap();
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| {
+                        name.eq_ignore_ascii_case("content-length")
+                    })
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    .expect("AWS request has a content length");
+                break (headers, end + 4, content_length);
+            }
+        };
+        while request.len() < body_start + content_length {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0, "request ended before its body");
+            request.extend_from_slice(&buffer[..count]);
+        }
+        let body = serde_json::from_slice(
+            &request[body_start..body_start + content_length],
+        )
+        .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        CapturedRequest { headers, body }
+    });
+    let config = aws_sdk_dynamodb::config::Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(
+            "test", "test", None, None, "test",
+        ))
+        .endpoint_url(format!("http://{address}"))
+        .retry_config(RetryConfig::disabled())
+        .build();
+    (
+        AppContext {
+            dynamodb: aws_sdk_dynamodb::Client::from_conf(config),
+            config: Config {
+                metadata_table_name: "recording-metadata".into(),
+            },
+        },
+        server,
+    )
+}
+
+fn event(request: Request) -> LambdaEvent<Request> {
+    LambdaEvent::new(request, lambda_runtime::Context::default())
+}
+
+fn get_transcription() -> Request {
+    Request::GetTranscription {
+        recording_id: RECORDING_ID.into(),
+    }
+}
+
+fn summary() -> SummarizationOutput {
+    serde_json::from_value(json!({
+        "summary_context": "The conversation continues.",
+        "summary_main_discussion": "A complete discussion summary.",
+        "title": "Recording title",
+        "keywords": ["Rust", "ingestion", "Rust"],
+        "highlights": [{
+            "timestamp_start": 1.25,
+            "timestamp_end": 4.5,
+            "description": "A highlight",
+            "reasoning": "Worth revisiting"
+        }],
+        "attentions": [{
+            "timestamp_start": 6.0,
+            "timestamp_end": 7.125,
+            "description": "Check this moment",
+            "reasoning": "A follow-up is needed"
+        }],
+        "transcription_errors": [{
+            "timestamp_start": 8.75,
+            "description": "A misheard word",
+            "reasoning": "Context suggests a different word"
+        }]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dispatches_get_transcription_using_existing_metadata_shape() {
+    let (app, server) = mock_dynamodb(
+        "200 OK",
+        json!({
+            "Item": {
+                "key": {"S": RECORDING_ID},
+                "unrelated": {"S": "not returned"},
+                "transcription": {"M": {
+                    "language": {"S": "en"},
+                    "segments": {"L": [
+                        {"M": {
+                            "start": {"N": "2.25"},
+                            "end": {"N": "3.5"},
+                            "text": {"S": "Hello, 世界"},
+                            "id": {"N": "5"}
+                        }},
+                        {"M": {
+                            "start": {"N": "0"},
+                            "end": {"N": "1.125"},
+                            "text": {"S": "Original order is preserved"}
+                        }}
+                    ]}
+                }}
+            }
+        }),
+    )
+    .await;
+    let result = handler(&app, event(get_transcription())).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!({
+            "operation": "get_transcription",
+            "segments": [
+                {"start": 2.25, "end": 3.5, "text": "Hello, 世界"},
+                {"start": 0.0, "end": 1.125, "text": "Original order is preserved"}
+            ]
+        })
+    );
+    let request = server.await.unwrap();
+    assert!(request.headers.contains("DynamoDB_20120810.GetItem"));
+    assert_eq!(
+        request.body,
+        json!({
+            "TableName": "recording-metadata",
+            "Key": {"key": {"S": RECORDING_ID}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn preserves_missing_and_malformed_transcription_errors() {
+    let cases = [
+        (
+            json!({}),
+            ErrorResponse("ItemNotFound", "Video clip not found"),
+        ),
+        (
+            json!({"Item": {"key": {"S": RECORDING_ID}}}),
+            ErrorResponse("ItemNotFound", "Transcription not found"),
+        ),
+        (
+            json!({"Item": {"transcription": {"S": "not a map"}}}),
+            ErrorResponse("InvalidInput", "Invalid transcription format"),
+        ),
+        (
+            json!({"Item": {"transcription": {"M": {}}}}),
+            ErrorResponse("InvalidInput", "Invalid transcription format"),
+        ),
+        (
+            json!({"Item": {"transcription": {"M": {"segments": {"S": "not a list"}}}}}),
+            ErrorResponse("InvalidInput", "Invalid transcription"),
+        ),
+        (
+            json!({"Item": {"transcription": {"M": {"segments": {"L": [{"M": {"start": {"N": "0"}, "text": {"S": "missing end"}}}]}}}}}),
+            ErrorResponse("InvalidInput", "Invalid transcription"),
+        ),
+    ];
+    for (response, expected) in cases {
+        let (app, server) = mock_dynamodb("200 OK", response).await;
+        assert_eq!(
+            handler(&app, event(get_transcription())).await.unwrap_err(),
+            expected
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn empty_transcription_remains_valid() {
+    let (app, server) = mock_dynamodb(
+        "200 OK",
+        json!({
+            "Item": {"transcription": {"M": {"segments": {"L": []}}}}
+        }),
+    )
+    .await;
+    assert_eq!(
+        handler(&app, event(get_transcription())).await.unwrap(),
+        Response::GetTranscription { segments: vec![] }
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dynamodb_read_failure_preserves_existing_diagnostic() {
+    let (app, server) = mock_dynamodb(
+        "400 Bad Request",
+        json!({
+            "__type": "ResourceNotFoundException", "message": "missing table"
+        }),
+    )
+    .await;
+    let diagnostic: Diagnostic = handler(&app, event(get_transcription()))
+        .await
+        .unwrap_err()
+        .into();
+    assert_eq!(diagnostic.error_type, "ItemNotFound");
+    assert_eq!(diagnostic.error_message, "Video clip not found");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dispatches_save_summary_and_preserves_complete_dynamodb_representation()
+ {
+    let (app, server) = mock_dynamodb("200 OK", json!({})).await;
+    let result = handler(
+        &app,
+        event(Request::SaveSummary {
+            recording_id: RECORDING_ID.into(),
+            summary: summary(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!({"operation": "save_summary"})
+    );
+    let request = server.await.unwrap();
+    assert!(request.headers.contains("DynamoDB_20120810.UpdateItem"));
+    assert_eq!(
+        request.body,
+        json!({
+            "TableName": "recording-metadata",
+            "Key": {"key": {"S": RECORDING_ID}},
+            "UpdateExpression": "SET #summary = :summary",
+            "ExpressionAttributeNames": {"#summary": "summary"},
+            "ExpressionAttributeValues": {":summary": {"M": {
+                "summary_context": {"S": "The conversation continues."},
+                "summary_main_discussion": {"S": "A complete discussion summary."},
+                "title": {"S": "Recording title"},
+                "keywords": {"L": [{"S": "Rust"}, {"S": "ingestion"}, {"S": "Rust"}]},
+                "highlights": {"L": [{"M": {
+                    "timestamp_start": {"N": "1.25"},
+                    "timestamp_end": {"N": "4.5"},
+                    "description": {"S": "A highlight"},
+                    "reasoning": {"S": "Worth revisiting"}
+                }}]},
+                "attentions": {"L": [{"M": {
+                    "timestamp_start": {"N": "6.0"},
+                    "timestamp_end": {"N": "7.125"},
+                    "description": {"S": "Check this moment"},
+                    "reasoning": {"S": "A follow-up is needed"}
+                }}]},
+                "transcription_errors": {"L": [{"M": {
+                    "timestamp_start": {"N": "8.75"},
+                    "description": {"S": "A misheard word"},
+                    "reasoning": {"S": "Context suggests a different word"}
+                }}]}
+            }}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn save_failure_returns_runtime_error_instead_of_acknowledgement() {
+    let (app, server) = mock_dynamodb(
+        "400 Bad Request",
+        json!({
+            "__type": "ResourceNotFoundException", "message": "missing table"
+        }),
+    )
+    .await;
+    let diagnostic: Diagnostic = handler(
+        &app,
+        event(Request::SaveSummary {
+            recording_id: RECORDING_ID.into(),
+            summary: summary(),
+        }),
+    )
+    .await
+    .unwrap_err()
+    .into();
+    assert_eq!(diagnostic.error_type, "ServerError");
+    assert_eq!(
+        diagnostic.error_message,
+        "Failed to update the summary in DynamoDB"
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn rejects_unknown_operations_and_incomplete_summaries() {
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "operation": "delete_recording", "recording_id": RECORDING_ID
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Request>(json!({
+            "operation": "save_summary", "recording_id": RECORDING_ID,
+            "summary": {"summary_context": "Missing all the other fields"}
+        }))
+        .is_err()
+    );
+}

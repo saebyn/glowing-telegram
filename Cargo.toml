@@ -5,6 +5,8 @@ members = [
   "video_ingestor",
   "audio_transcriber",
   "summarize_transcription",
+  "gt_ingestion_state",
+  "ingestion_state",
   "crud_api",
   "ai_chat_lambda",
   "types",
@@ -42,6 +44,7 @@ types = { path = "./types", default-features = false }
 gt_secrets = { path = "./gt_secrets" }
 gt_axum = { path = "./gt_axum" }
 gt_app = { path = "./gt_app" }
+gt_ingestion_state = { path = "./gt_ingestion_state" }
 gt_postgres = { path = "./gt_postgres" }
 aws-config = "1.8.15"
 aws-sdk-secretsmanager = { version = "1.103.0" }

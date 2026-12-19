@@ -168,6 +168,11 @@ FROM runtime_base AS render_pipeline_reporter
 COPY --from=rust_builder /app/target/release/render_pipeline_reporter /bootstrap
 ENTRYPOINT ["/bootstrap"]
 
+# ingestion_state
+FROM runtime_base AS ingestion_state
+COPY --from=rust_builder /app/target/release/ingestion_state /bootstrap
+ENTRYPOINT ["/bootstrap"]
+
 # summarize_transcription
 FROM runtime_base AS summarize_transcription
 COPY --from=rust_builder /app/target/release/summarize_transcription /bootstrap

@@ -26,6 +26,7 @@ export default class RepoStack extends cdk.Stack {
         'crud-lambda',
         'ai-chat-lambda',
         'summarize-transcription-lambda',
+        'ingestion-state-lambda',
         'audio-transcription',
         'video-ingestor',
         'twitch-lambda',
