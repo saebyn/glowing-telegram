@@ -436,3 +436,56 @@ async fn retrieves_timing_and_requires_matching_write_receipt() {
         );
     }
 }
+
+#[tokio::test]
+async fn video_versions_and_selective_result_wire_contract() {
+    let (client, server) = mock_lambda(
+        200,
+        "",
+        r#"{"operation":"get_ingestion_versions","versions":{"peaks":"v1"}}"#,
+    )
+    .await;
+    assert_eq!(
+        client.get_ingestion_versions("r").await.unwrap()[STEP_PEAKS],
+        "v1"
+    );
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"get_ingestion_versions","recording_id":"r"})
+    );
+    let results = VideoIngestionResults {
+        peaks: Some(Versioned {
+            version: "v2".into(),
+            value: "peaks/r".into(),
+        }),
+        ..Default::default()
+    };
+    for op in ["save_video_ingestion_results", "save_summary"] {
+        let (client, server) =
+            mock_lambda(200, "", &json!({"operation":op}).to_string()).await;
+        let result = client
+            .save_video_ingestion_results("r", results.clone())
+            .await;
+        if op == "save_video_ingestion_results" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::UnexpectedResponse { .. })));
+        }
+        assert_eq!(
+            server.await.unwrap().body,
+            json!({
+                "operation":"save_video_ingestion_results","recording_id":"r",
+                "results":{"peaks":{"version":"v2","value":"peaks/r"}}
+            })
+        );
+    }
+}
+
+#[test]
+fn rejects_unpaired_video_outputs_and_versions() {
+    for peaks in [json!({"value":"peaks/r"}), json!({"version":"v2"})] {
+        assert!(serde_json::from_value::<Request>(json!({
+            "operation":"save_video_ingestion_results","recording_id":"r","results":{"peaks":peaks}
+        })).is_err());
+    }
+}

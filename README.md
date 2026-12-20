@@ -99,7 +99,7 @@ This repository contains these directories:
 1. `ai_chat_lambda` - OpenAI API wrapper for chat completion
 1. `chat_processor_lambda` - Processes Twitch chat messages from SQS queue
 1. `crud_api` - RESTful API for DynamoDB CRUD operations with user-scoped access control
-1. `ingestion_state` - Direct-invocation host adapter for reading transcriptions and persisting complete summaries in DynamoDB
+1. `ingestion_state` - Direct-invocation host adapter for video processing versions and results, transcription data and summaries in DynamoDB
 1. `media_lambda` - Handles media-related operations
 1. `summarize_transcription` - Episode summarization using OpenAI's API
 1. `twitch_lambda` - Twitch authentication and EventSub webhook handling

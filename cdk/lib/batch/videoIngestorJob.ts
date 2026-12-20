@@ -2,7 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 
 import * as batch from 'aws-cdk-lib/aws-batch';
-import type * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
@@ -13,7 +13,7 @@ import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 interface VideoIngestorConstructProps {
   videoArchiveBucket: s3.IBucket;
   outputBucket: s3.IBucket;
-  videoMetadataTable: dynamodb.ITable;
+  ingestionState: lambda.IFunction;
 
   jobQueue: batch.IJobQueue;
 
@@ -46,7 +46,7 @@ export default class VideoIngestorConstruct extends Construct {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
 
-    props.videoMetadataTable.grantReadWriteData(jobRole);
+    props.ingestionState.grantInvoke(jobRole);
     props.videoArchiveBucket.grantRead(jobRole);
     props.outputBucket.grantWrite(jobRole);
 
@@ -81,7 +81,7 @@ export default class VideoIngestorConstruct extends Construct {
           TRANSCODE_PREFIX: 'transcode',
           AUDIO_PREFIX: 'audio',
           PEAKS_PREFIX: 'peaks',
-          DYNAMODB_TABLE: props.videoMetadataTable.tableName,
+          INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
           SPEECH_TRACK_NUMBER: '1', // as of 2025-08-03, this is now track 1 instead of 2
           NOISE_TOLERANCE: '0.004',
           SILENCE_DURATION: '30',

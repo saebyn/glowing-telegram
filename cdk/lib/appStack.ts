@@ -107,7 +107,7 @@ export default class AppStack extends cdk.Stack {
     const videoIngester = new VideoIngestorConstruct(this, 'VideoIngesterJob', {
       jobQueue: batchEnvironment.cpuJobQueue,
       outputBucket: dataStore.outputBucket,
-      videoMetadataTable: dataStore.videoMetadataTable,
+      ingestionState,
       videoArchiveBucket: dataStore.videoArchive,
       tagOrDigest,
     });

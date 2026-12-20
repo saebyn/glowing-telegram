@@ -12,10 +12,37 @@ The interface supports these operations:
 
 | Operation | Request fields | Successful response fields |
 | --- | --- | --- |
+| `get_ingestion_versions` | `recording_id` | `versions` mapping processing steps to version strings |
+| `save_video_ingestion_results` | `recording_id`, `results` | No additional fields |
 | `get_transcription_metadata` | `recording_id` | `metadata` containing `silence` and optional `duration` in seconds |
 | `save_transcription` | `recording_id`, `transcription` | No additional fields |
 | `get_transcription` | `recording_id` | `transcription` |
 | `save_summary` | `recording_id`, `summary` | No additional fields |
+
+The video worker compares stored versions with its own step versions before
+downloading the recording. A new recording returns an empty map. Lookup
+errors fail the job. When every step is current, the worker exits immediately.
+An HLS refresh also refreshes source metadata and the exact video frame count.
+
+Each supplied result carries its own `version` and `value`. The host updates
+these together and leaves omitted steps untouched. A peaks-only save looks
+like this.
+
+```json
+{
+  "operation": "save_video_ingestion_results",
+  "recording_id": "recording.mkv",
+  "results": {
+    "peaks": { "version": "v1.0.0", "value": "peaks/recording.mkv" }
+  }
+}
+```
+
+The `audio` and `transcode` results correspond to the `audio_upload` and
+`transcode_hls` steps. The other result names match their step names.
+An empty `silence` list replaces previous detections. The worker sends a
+single save after all selected tasks succeed and waits for acknowledgement.
+S3 uploads can already exist if a task or the save fails.
 
 Both transcription operations use the same complete `Transcription`. It contains
 `text`, `language`, and ordered `segments`. Each segment requires `start`, `end`,

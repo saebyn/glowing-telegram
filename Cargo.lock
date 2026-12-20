@@ -5126,10 +5126,11 @@ name = "video_ingestor"
 version = "0.1.0"
 dependencies = [
  "aws-config",
- "aws-sdk-dynamodb",
+ "aws-sdk-lambda",
  "aws-sdk-s3",
  "figment",
  "gt_ffmpeg",
+ "gt_ingestion_state",
  "serde",
  "serde_json",
  "tempfile",
