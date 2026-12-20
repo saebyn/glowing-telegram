@@ -99,7 +99,7 @@ This repository contains these directories:
 1. `ai_chat_lambda` - OpenAI API wrapper for chat completion
 1. `chat_processor_lambda` - Processes Twitch chat messages from SQS queue
 1. `crud_api` - RESTful API for DynamoDB CRUD operations with user-scoped access control
-1. `ingestion_state` - Direct-invocation host adapter for video processing versions and results, transcription data and summaries in DynamoDB
+1. `ingestion_state` - Direct-invocation host adapter for video processing results, transcription data and summaries in DynamoDB and embeddings in Aurora
 1. `media_lambda` - Handles media-related operations
 1. `summarize_transcription` - Episode summarization using OpenAI's API
 1. `twitch_lambda` - Twitch authentication and EventSub webhook handling
@@ -108,7 +108,7 @@ This repository contains these directories:
 
 ### Batch Processing Services
 1. `audio_transcriber` - Transcribes audio using HuggingFace Whisper transformers with EFS model caching
-1. `embedding_service` - Generates vector embeddings and stores them in Aurora PostgreSQL with pgvector
+1. `embedding_service` - Generates embeddings and saves changed results through ingestion state
 1. `render_job` - Video rendering pipeline
 1. `upload_video` - Video upload processing
 1. `video_ingestor` - Analyzes videos for silence detection, extracts audio tracks and keyframes
@@ -454,12 +454,12 @@ The `embedding_service` generates vector embeddings for semantic search capabili
 **Features:**
 - Text embedding generation using OpenAI text-embedding-3-small
 - Vector similarity search with pgvector
-- Automatic embedding updates via DynamoDB streams
-- Integration tests with testcontainers
+- Per-recording refresh of missing or changed text during ingestion
+- Local SDK tests and a Docker-backed pgvector transaction test
 
 **Usage:**
-1. Episodes/transcripts automatically generate embeddings
-2. Embeddings stored in Aurora with pgvector
+1. Ingestion submits the recording key after summarization
+2. The ingestion state Lambda stores embeddings in Aurora with pgvector
 3. Search via vector similarity queries
 4. Results ranked by cosine similarity
 
@@ -491,8 +491,9 @@ Services are configured via environment variables injected by CDK:
 - `DEVICE=cuda` - Use GPU acceleration (auto-detected)
 
 *embedding_service:*
-- `DATABASE_URL` - Aurora PostgreSQL connection string
-- `OPENAI_API_KEY` - Retrieved from AWS Secrets Manager
+- `INGESTION_STATE_FUNCTION_ARN` - Host ingestion state Lambda
+- `OPENAI_SECRET_ARN` - OpenAI API key secret
+- `OPENAI_MODEL` - Embedding model
 
 *twitch_lambda:*
 - `EVENTSUB_SECRET` - Twitch EventSub webhook secret

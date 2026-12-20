@@ -9,6 +9,7 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { createIngestionState } from '../lib/appStack';
 import AudioTranscriberJobConstruct from '../lib/batch/audioTranscriberJob';
 import VideoIngestorConstruct from '../lib/batch/videoIngestorJob';
+import EmbeddingServiceConstruct from '../lib/batch/embeddingServiceJob';
 import RepoStack from '../lib/repoStack';
 import StreamIngestionConstruct from '../lib/streamIngestion';
 import TaskMonitoringConstruct from '../lib/taskMonitoring';
@@ -23,17 +24,25 @@ function synthesizeIngestion(): Template {
     `${name}Queue`,
     stack.formatArn({ service: 'batch', resource: 'job-queue', resourceName: name }),
   );
-  const job = (name: string) => batch.EcsJobDefinition.fromJobDefinitionArn(
-    stack,
-    `${name}Job`,
-    stack.formatArn({ service: 'batch', resource: 'job-definition', resourceName: `${name}:1` }),
-  );
-
   const metadata = table('Metadata', 'video-metadata');
-  const state = createIngestionState(stack, metadata, 'test-tag');
+  const vpc = new cdk.aws_ec2.Vpc(stack, 'Vpc', {
+    natGateways: 0,
+    subnetConfiguration: [{ name: 'Private', subnetType: cdk.aws_ec2.SubnetType.PRIVATE_WITH_EGRESS }],
+  });
+  const state = createIngestionState(stack, {
+    table: metadata, vpc, databaseEndpoint: 'db.internal',
+    databaseSecret: new secretsmanager.Secret(stack, 'DatabaseSecret'),
+    tagOrDigest: 'test-tag',
+  });
   const videoArchive = s3.Bucket.fromBucketName(stack, 'Archive', 'video-archive');
   const outputBucket = s3.Bucket.fromBucketName(stack, 'Output', 'media-output');
   const cpuBatchJobQueue = queue('cpu');
+  const openaiSecret = secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
+      service: 'secretsmanager', resource: 'secret', resourceName: 'openai-AbCdEf',
+    }));
+  const embedding = new EmbeddingServiceConstruct(stack, 'Embedding', {
+    ingestionState: state, openaiSecret, jobQueue: cpuBatchJobQueue, tagOrDigest: 'test-tag',
+  });
   const video = new VideoIngestorConstruct(stack, 'Video', {
     videoArchiveBucket: videoArchive,
     outputBucket,
@@ -54,15 +63,13 @@ function synthesizeIngestion(): Template {
     }),
     audioTranscriberJob: audio.jobDefinition,
     videoIngesterJob: video.jobDefinition,
-    embeddingServiceJob: job('embedding'),
+    embeddingServiceJob: embedding.jobDefinition,
     cpuBatchJobQueue,
     gpuBatchJobQueue: queue('gpu'),
     videoMetadataTable: metadata,
     streamsTable: table('Streams', 'streams'),
     videoArchive,
-    openaiSecret: secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
-      service: 'secretsmanager', resource: 'secret', resourceName: 'openai-AbCdEf',
-    })),
+    openaiSecret,
     mediaDistribution: new cloudfront.Distribution(stack, 'Media', {
       defaultBehavior: { origin: new origins.HttpOrigin('media.example.com') },
     }),
@@ -136,7 +143,8 @@ test('moves DynamoDB access to the state Lambda and scopes the summarizer invoke
   expect(stateGrants).toContain('dynamodb:UpdateItem');
   expect(stateGrants).toContain('table/video-metadata');
   expect(stateGrants).not.toContain('table/streams');
-  expect(stateGrants).not.toContain('secretsmanager:');
+  expect(stateGrants).toContain('DatabaseSecret');
+  expect(stateGrants).not.toContain('openai-AbCdEf');
   expect(summaryGrants).not.toContain('dynamodb:');
   expect(summaryGrants).not.toContain('table/video-metadata');
   expect(summaryGrants).toContain('secretsmanager:GetSecretValue');
@@ -211,4 +219,29 @@ test.each(['audio-transcription', 'video-ingestor'])('%s invokes the shared stat
     expect(JSON.stringify(grants)).not.toContain('s3:PutObject');
   }
   expect(JSON.stringify(grants)).not.toContain('dynamodb:');
+});
+
+test('only the state adapter has database access for embedding generation', () => {
+  const template = synthesizeIngestion();
+  const { state } = ingestionFunctions(template);
+  const fn = template.findResources('AWS::Lambda::Function')[state].Properties;
+  expect(fn.VpcConfig.SubnetIds.length).toBeGreaterThan(0);
+  expect(fn.Environment.Variables.DATABASE_ENDPOINT).toBe('db.internal');
+  template.hasResourceProperties('AWS::EC2::VPCEndpoint', {
+    VpcEndpointType: 'Gateway', RouteTableIds: Match.anyValue(),
+  });
+  const container = Object.values(template.findResources('AWS::Batch::JobDefinition'))
+    .map(job => job.Properties.ContainerProperties)
+    .find(props => JSON.stringify(props.Image).includes('/glowing-telegram/embedding-service:test-tag'));
+  expect(container.Command).toEqual(['process', 'Ref::video_key']);
+  expect(container.Environment).toContainEqual({
+    Name: 'INGESTION_STATE_FUNCTION_ARN', Value: { 'Fn::GetAtt': [state, 'Arn'] },
+  });
+  expect(JSON.stringify(container.Environment)).not.toMatch(/DATABASE_|DYNAMODB_TABLE/);
+  const grants = roleStatements(template, container.JobRoleArn['Fn::GetAtt'][0]);
+  expect(JSON.stringify(grants)).not.toMatch(/dynamodb:|rds-db:|DatabaseSecret/);
+  expect(JSON.stringify(grants)).toContain('openai-AbCdEf');
+  const invoke = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
+  expect(invoke).toHaveLength(1);
+  expect([invoke[0].Resource].flat()).toContainEqual({ 'Fn::GetAtt': [state, 'Arn'] });
 });

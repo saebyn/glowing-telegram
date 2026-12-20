@@ -103,7 +103,15 @@ async fn mock_responses(
     (
         AppContext {
             dynamodb: aws_sdk_dynamodb::Client::from_conf(config),
+            aws_config: aws_config::SdkConfig::builder().build(),
+            schema: tokio::sync::OnceCell::new(),
             config: Config {
+                database: gt_postgres::PostgresConfig {
+                    database_endpoint: "localhost".into(),
+                    database_port: 5432,
+                    database_name: "vectors".into(),
+                    database_secret_arn: "secret".into(),
+                },
                 metadata_table_name: "recording-metadata".into(),
             },
         },
@@ -562,4 +570,29 @@ async fn failed_final_write_does_not_acknowledge_empty_silence_result() {
         body["ExpressionAttributeValues"][":silence"],
         json!({"L":[]})
     );
+}
+
+#[tokio::test]
+async fn embedding_lookup_projects_text_without_segments_and_rejects_missing_text()
+ {
+    let (ctx, server) =
+        mock_dynamodb("200 OK", json!({"Item":{"stream_id":{"S":"s"}}})).await;
+    let result = handler(
+        &ctx,
+        event(Request::GetEmbeddingInput {
+            recording_id: RECORDING_ID.into(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(ErrorResponse("InvalidInput", "Missing transcription text"))
+    );
+    let body = server.await.unwrap().body;
+    assert_eq!(body["ConsistentRead"], true);
+    assert_eq!(
+        body["ProjectionExpression"],
+        "stream_id, transcription.#text, #summary"
+    );
+    assert!(!ctx.schema.initialized());
 }

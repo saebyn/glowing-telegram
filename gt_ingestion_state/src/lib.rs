@@ -12,6 +12,8 @@ use aws_sdk_lambda::{
 };
 use serde::{Deserialize, Serialize};
 
+mod embeddings;
+pub use embeddings::*;
 mod video;
 pub use video::*;
 
@@ -86,6 +88,13 @@ pub struct SummarizationOutput {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    GetEmbeddingInput {
+        recording_id: String,
+    },
+    SaveEmbeddings {
+        recording_id: String,
+        results: EmbeddingResults,
+    },
     GetIngestionVersions {
         recording_id: String,
     },
@@ -116,6 +125,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Response {
+    GetEmbeddingInput { input: Box<EmbeddingInput> },
+    SaveEmbeddings {},
     GetIngestionVersions { versions: IngestionVersions },
     SaveVideoIngestionResults {},
     GetTranscriptionMetadata { metadata: TranscriptionMetadata },
@@ -127,6 +138,8 @@ pub enum Response {
 impl Response {
     const fn operation(&self) -> &'static str {
         match self {
+            Self::GetEmbeddingInput { .. } => "get_embedding_input",
+            Self::SaveEmbeddings {} => "save_embeddings",
             Self::GetIngestionVersions { .. } => "get_ingestion_versions",
             Self::SaveVideoIngestionResults {} => {
                 "save_video_ingestion_results"

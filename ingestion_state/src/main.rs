@@ -1,7 +1,8 @@
 //! The GT host implementation of the ingestion state interface.
 //!
 //! This direct-invocation Lambda owns the mapping between the shared
-//! ingestion contract and GT's existing recording metadata in `DynamoDB`.
+//! ingestion contract and GT's recording metadata in `DynamoDB`
+//! and vector embeddings in PostgreSQL.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use gt_ingestion_state::{
@@ -12,17 +13,22 @@ use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use serde::Deserialize;
 use std::collections::HashMap;
 
+mod embeddings;
 mod video;
 
 #[derive(Debug, Deserialize)]
 struct Config {
     metadata_table_name: String,
+    #[serde(flatten)]
+    database: gt_postgres::PostgresConfig,
 }
 
 #[derive(Debug)]
 struct AppContext {
     dynamodb: aws_sdk_dynamodb::Client,
     config: Config,
+    aws_config: aws_config::SdkConfig,
+    schema: tokio::sync::OnceCell<()>,
 }
 
 impl gt_app::ContextProvider<Config> for AppContext {
@@ -30,6 +36,8 @@ impl gt_app::ContextProvider<Config> for AppContext {
         Self {
             dynamodb: aws_sdk_dynamodb::Client::new(&aws_config),
             config,
+            aws_config,
+            schema: tokio::sync::OnceCell::new(),
         }
     }
 }
@@ -63,6 +71,19 @@ async fn handler(
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
     match event.payload {
+        Request::GetEmbeddingInput { recording_id } => {
+            let input = embeddings::input(app_context, recording_id).await?;
+            Ok(Response::GetEmbeddingInput {
+                input: Box::new(input),
+            })
+        }
+        Request::SaveEmbeddings {
+            recording_id,
+            results,
+        } => {
+            embeddings::save(app_context, recording_id, results).await?;
+            Ok(Response::SaveEmbeddings {})
+        }
         Request::GetIngestionVersions { recording_id } => {
             let versions = video::versions(app_context, recording_id).await?;
             Ok(Response::GetIngestionVersions { versions })

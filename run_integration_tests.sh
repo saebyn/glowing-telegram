@@ -260,7 +260,9 @@ cd "$SERVICE"
 print_info "Starting integration tests for $SERVICE..."
 
 # Check if this is a Rust service
-if [[ -f "Cargo.toml" ]]; then
+if [[ "$SERVICE" == "embedding_service" ]]; then
+    ./tests/run_integration_tests.sh
+elif [[ -f "Cargo.toml" ]]; then
     print_info "Running Rust integration tests..."
     if cargo test ${VERBOSE} -- --ignored --nocapture; then
         print_success "Integration tests completed successfully!"
