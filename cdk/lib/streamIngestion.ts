@@ -18,6 +18,7 @@ import { LOG_GROUP_PREFIX, LOG_RETENTION } from './util/deploymentDefaults';
 import type TaskMonitoringConstruct from './taskMonitoring';
 
 interface StreamIngestionConstructProps {
+  ingestionState: lambda.IFunction;
   taskMonitoring: TaskMonitoringConstruct;
   audioTranscriberJob: batch.IJobDefinition;
   videoIngesterJob: batch.IJobDefinition;
@@ -47,18 +48,6 @@ export default class StreamIngestionConstruct extends Construct {
   ) {
     super(scope, id);
 
-    const ingestionState = new ServiceLambda(this, 'IngestionState', {
-      repository: 'ingestion-state-lambda',
-      tagOrDigest: props.tagOrDigest || undefined,
-      lambdaOptions: {
-        timeout: cdk.Duration.minutes(1),
-        environment: {
-          METADATA_TABLE_NAME: props.videoMetadataTable.tableName,
-        },
-      },
-    });
-    props.videoMetadataTable.grantReadWriteData(ingestionState.lambda);
-
     const summarizeTranscription = new ServiceLambda(
       this,
       'SummarizeTranscription',
@@ -69,7 +58,7 @@ export default class StreamIngestionConstruct extends Construct {
           timeout: cdk.Duration.minutes(15),
           environment: {
             OPENAI_SECRET_ARN: props.openaiSecret.secretArn,
-            INGESTION_STATE_FUNCTION_ARN: ingestionState.lambda.functionArn,
+            INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
             OPENAI_MODEL: 'gpt-6-luna',
             OPENAI_INSTRUCTIONS: `
 Generate a detailed summary report for the given transcript of a 20-minute video, using the provided context summary of preceding videos to enhance continuity and depth.
@@ -100,7 +89,7 @@ The summary you generate must be not only informational for content review but a
       },
     );
 
-    ingestionState.lambda.grantInvoke(summarizeTranscription.lambda);
+    props.ingestionState.grantInvoke(summarizeTranscription.lambda);
     props.openaiSecret.grantRead(summarizeTranscription.lambda);
 
     // Create log group for Step Functions state machine

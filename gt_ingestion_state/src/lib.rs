@@ -18,6 +18,33 @@ pub struct TranscriptionSegment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    pub tokens: Vec<f64>,
+    pub temperature: f64,
+    pub avg_logprob: f64,
+    pub compression_ratio: f64,
+    pub no_speech_prob: f64,
+}
+
+/// Complete transcription shared by the producer and consumers.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Transcription {
+    pub text: String,
+    pub language: String,
+    pub segments: Vec<TranscriptionSegment>,
+}
+
+/// A silence interval in seconds.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Silence {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
+/// Optional timing data used to select audio for transcription.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+pub struct TranscriptionMetadata {
+    pub silence: Vec<Silence>,
+    pub duration: Option<f64>,
 }
 
 /// A highlighted range or a range needing attention in the summary.
@@ -56,6 +83,13 @@ pub struct SummarizationOutput {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    GetTranscriptionMetadata {
+        recording_id: String,
+    },
+    SaveTranscription {
+        recording_id: String,
+        transcription: Transcription,
+    },
     GetTranscription {
         recording_id: String,
     },
@@ -67,18 +101,24 @@ pub enum Request {
 
 /// Successful responses from a host's ingestion state Lambda.
 ///
-/// `SaveSummary` acknowledges completed persistence. A handler must return an
+/// Save operations acknowledge completed persistence. A handler must return an
 /// error through its Lambda runtime if the write has not succeeded.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Response {
-    GetTranscription { segments: Vec<TranscriptionSegment> },
+    GetTranscriptionMetadata { metadata: TranscriptionMetadata },
+    SaveTranscription {},
+    GetTranscription { transcription: Transcription },
     SaveSummary {},
 }
 
 impl Response {
     const fn operation(&self) -> &'static str {
         match self {
+            Self::GetTranscriptionMetadata { .. } => {
+                "get_transcription_metadata"
+            }
+            Self::SaveTranscription {} => "save_transcription",
             Self::GetTranscription { .. } => "get_transcription",
             Self::SaveSummary {} => "save_summary",
         }
@@ -137,7 +177,53 @@ impl Client {
         }
     }
 
-    /// Retrieve all transcription segments for a recording.
+    /// Retrieve silence intervals and duration for a recording.
+    ///
+    /// # Errors
+    /// Returns an error on invocation, handler or protocol failure.
+    pub async fn get_transcription_metadata(
+        &self,
+        recording_id: &str,
+    ) -> Result<TranscriptionMetadata, Error> {
+        match self
+            .invoke(Request::GetTranscriptionMetadata {
+                recording_id: recording_id.to_owned(),
+            })
+            .await?
+        {
+            Response::GetTranscriptionMetadata { metadata } => Ok(metadata),
+            response => Err(Error::UnexpectedResponse {
+                expected: "get_transcription_metadata",
+                actual: response.operation(),
+            }),
+        }
+    }
+
+    /// Store the full transcription and wait for the host to acknowledge it.
+    ///
+    /// # Errors
+    /// Returns an error on invocation, handler or protocol failure.
+    pub async fn save_transcription(
+        &self,
+        recording_id: &str,
+        transcription: Transcription,
+    ) -> Result<(), Error> {
+        match self
+            .invoke(Request::SaveTranscription {
+                recording_id: recording_id.to_owned(),
+                transcription,
+            })
+            .await?
+        {
+            Response::SaveTranscription {} => Ok(()),
+            response => Err(Error::UnexpectedResponse {
+                expected: "save_transcription",
+                actual: response.operation(),
+            }),
+        }
+    }
+
+    /// Retrieve the complete transcription for a recording.
     ///
     /// # Errors
     /// Returns an error if invocation, the host operation, or response
@@ -145,14 +231,14 @@ impl Client {
     pub async fn get_transcription(
         &self,
         recording_id: &str,
-    ) -> Result<Vec<TranscriptionSegment>, Error> {
+    ) -> Result<Transcription, Error> {
         match self
             .invoke(Request::GetTranscription {
                 recording_id: recording_id.to_owned(),
             })
             .await?
         {
-            Response::GetTranscription { segments } => Ok(segments),
+            Response::GetTranscription { transcription } => Ok(transcription),
             response => Err(Error::UnexpectedResponse {
                 expected: "get_transcription",
                 actual: response.operation(),

@@ -1,6 +1,6 @@
 import * as cdk from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
-import { YouTubeConnections } from '@saebyn/glowing-telegram-cdk-constructs';
+import { ServiceLambda, YouTubeConnections } from '@saebyn/glowing-telegram-cdk-constructs';
 import { Repository } from 'aws-cdk-lib/aws-ecr';
 import { DockerImageCode } from 'aws-cdk-lib/aws-lambda';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
@@ -92,12 +92,14 @@ export default class AppStack extends cdk.Stack {
       },
     );
 
+    const ingestionState = createIngestionState(this, dataStore.videoMetadataTable, tagOrDigest);
+
     const audioTranscriber = new AudioTranscriberJobConstruct(
       this,
       'AudioTranscriberJob',
       {
         outputBucket: dataStore.outputBucket,
-        videoMetadataTable: dataStore.videoMetadataTable,
+        ingestionState,
         tagOrDigest,
       },
     );
@@ -132,6 +134,7 @@ export default class AppStack extends cdk.Stack {
     });
 
     const streamIngestion = new StreamIngestion(this, 'StreamIngestion', {
+      ingestionState,
       audioTranscriberJob: audioTranscriber.jobDefinition,
       videoIngesterJob: videoIngester.jobDefinition,
       embeddingServiceJob: embeddingService.jobDefinition,
@@ -295,4 +298,22 @@ export default class AppStack extends cdk.Stack {
       description: `OAuth Logout URI - ${environmentName}`,
     });
   }
+}
+
+// AppStack owns the GT adapter. Both processing constructs consume its IFunction.
+export function createIngestionState(
+  scope: Construct,
+  table: cdk.aws_dynamodb.ITable,
+  tagOrDigest?: string,
+): cdk.aws_lambda.IFunction {
+  const state = new ServiceLambda(scope, 'RecordingIngestionState', {
+    repository: 'ingestion-state-lambda',
+    tagOrDigest: tagOrDigest || undefined,
+    lambdaOptions: {
+      timeout: cdk.Duration.minutes(1),
+      environment: { METADATA_TABLE_NAME: table.tableName },
+    },
+  });
+  table.grantReadWriteData(state.lambda);
+  return state.lambda;
 }

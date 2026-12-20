@@ -1,14 +1,13 @@
 /// This module provides functionality to transcribe audio files using the Whisper model.
 /// It handles downloading audio files from S3, running the Whisper model on them,
 /// and processing the transcription results.
-use types::Silence;
+use gt_ingestion_state::{Silence, Transcription};
 
 use aws_sdk_s3::primitives::ByteStream;
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
-use types::Transcription;
 
 #[derive(Error, Debug)]
 pub enum AudioTranscriberError {

@@ -2,7 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 
 import * as batch from 'aws-cdk-lib/aws-batch';
-import type * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
@@ -12,7 +12,7 @@ import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface AudioTranscriberJobConstructProps {
   outputBucket: s3.IBucket;
-  videoMetadataTable: dynamodb.ITable;
+  ingestionState: lambda.IFunction;
   tagOrDigest?: string;
 }
 
@@ -42,7 +42,7 @@ export default class AudioTranscriberJobConstruct extends Construct {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
 
-    props.videoMetadataTable.grantReadWriteData(jobRole);
+    props.ingestionState.grantInvoke(jobRole);
     props.outputBucket.grantRead(jobRole);
 
     const repo = ecr.Repository.fromRepositoryName(
@@ -70,7 +70,7 @@ export default class AudioTranscriberJobConstruct extends Construct {
 
         environment: {
           INPUT_BUCKET: props.outputBucket.bucketName,
-          DYNAMODB_TABLE: props.videoMetadataTable.tableName,
+          INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
           NVIDIA_DRIVER_CAPABILITIES: 'all',
           RUST_LOG: 'info',
         },

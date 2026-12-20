@@ -149,11 +149,25 @@ async fn serve_transcription_and_secret(server: &TcpListener) {
         body,
         json!({"operation": "get_transcription", "recording_id": RECORDING})
     );
+    let mut full = segments();
+    for segment in full.as_array_mut().unwrap() {
+        segment.as_object_mut().unwrap().extend(
+            json!({
+                "tokens":[10, 11], "temperature":0, "avg_logprob":-0.2,
+                "compression_ratio":1.2, "no_speech_prob":0.1
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+    }
     reply(
         &mut socket,
         "200 OK",
         "",
-        &json!({"operation": "get_transcription", "segments": segments()}),
+        &json!({"operation": "get_transcription", "transcription": {
+            "segments":full, "language":"en", "text":"Full transcription"
+        }}),
     )
     .await;
 

@@ -181,13 +181,9 @@ fn unknown_operations_and_incomplete_requests_are_rejected() {
 
 #[tokio::test]
 async fn retrieves_segments_through_synchronous_lambda_invocation() {
-    let segments = vec![TranscriptionSegment {
-        start: 0.25,
-        end: 1.5,
-        text: "Hello from the recording".to_owned(),
-    }];
+    let transcript = transcription();
     let response =
-        json!({"operation":"get_transcription", "segments": segments});
+        json!({"operation":"get_transcription", "transcription": transcript});
     let (client, server) = mock_lambda(200, "", &response.to_string()).await;
 
     assert_eq!(
@@ -195,7 +191,7 @@ async fn retrieves_segments_through_synchronous_lambda_invocation() {
             .get_transcription("folder/recording.mp4")
             .await
             .unwrap(),
-        segments
+        transcript
     );
     let request = server.await.unwrap();
     assert!(request.headers.starts_with("POST /2015-03-31/functions/"));
@@ -296,7 +292,7 @@ async fn rejects_responses_for_the_wrong_operation() {
     let (client, server) = mock_lambda(
         200,
         "",
-        r#"{"operation":"get_transcription","segments":[]}"#,
+        r#"{"operation":"get_transcription","transcription":{"text":"","language":"en","segments":[]}}"#,
     )
     .await;
     assert!(matches!(
@@ -395,9 +391,48 @@ fn rejects_asynchronous_acceptance_and_preserves_function_errors_without_payload
 fn accepts_an_empty_transcription() {
     assert_eq!(
         decode_response(&output(
-            r#"{"operation":"get_transcription","segments":[]}"#,
+            r#"{"operation":"get_transcription","transcription":{"text":"","language":"en","segments":[]}}"#,
         ))
         .unwrap(),
-        Response::GetTranscription { segments: vec![] }
+        Response::GetTranscription { transcription: Transcription { text: String::new(), language: "en".into(), segments: vec![] } }
     );
+}
+
+fn transcription() -> Transcription {
+    serde_json::from_value(json!({
+        "text":"Hello", "language":"en",
+        "segments":[{"start":0.25,"end":1.5,"text":"Hello","tokens":[2,7],
+        "temperature":0,"avg_logprob":-0.2,"compression_ratio":1.4,"no_speech_prob":0.03}]
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn retrieves_timing_and_requires_matching_write_receipt() {
+    let (client, server) = mock_lambda(200, "", r#"{"operation":"get_transcription_metadata","metadata":{"silence":[],"duration":7.5}}"#).await;
+    assert_eq!(
+        client
+            .get_transcription_metadata("r")
+            .await
+            .unwrap()
+            .duration,
+        Some(7.5)
+    );
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"get_transcription_metadata","recording_id":"r"})
+    );
+    for op in ["save_transcription", "save_summary"] {
+        let (client, server) =
+            mock_lambda(200, "", &json!({"operation":op}).to_string()).await;
+        let result = client.save_transcription("r", transcription()).await;
+        if op == "save_transcription" {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::UnexpectedResponse { .. })));
+        }
+        assert_eq!(
+            server.await.unwrap().body,
+            json!({"operation":"save_transcription","recording_id":"r","transcription":transcription()})
+        );
+    }
 }

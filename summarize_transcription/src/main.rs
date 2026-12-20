@@ -4,7 +4,7 @@
  * The function summarizes an audio transcription using the `OpenAI` API and
  * persists the result through the host's ingestion state Lambda.
  */
-use gt_ingestion_state::{SummarizationOutput, TranscriptionSegment};
+use gt_ingestion_state::SummarizationOutput;
 use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use openai_dive::v1::error::APIError;
 use openai_dive::v1::resources::shared::FinishReason::StopSequenceReached;
@@ -106,8 +106,16 @@ impl gt_app::ContextProvider<Config> for AppContext {
 
 #[derive(Debug, Serialize)]
 struct SummarizationInput {
-    transcription: Vec<TranscriptionSegment>,
+    transcription: Vec<PromptSegment>,
     summarization_context: String,
+}
+
+// Keep Whisper diagnostics and token IDs out of the OpenAI prompt.
+#[derive(Debug, Serialize)]
+struct PromptSegment {
+    start: f64,
+    end: f64,
+    text: String,
 }
 
 #[tokio::main]
@@ -141,6 +149,16 @@ async fn summarize(
         .ingestion_state
         .get_transcription(&payload.input_key)
         .await?;
+
+    let transcription = transcription
+        .segments
+        .into_iter()
+        .map(|segment| PromptSegment {
+            start: segment.start,
+            end: segment.end,
+            text: segment.text,
+        })
+        .collect();
 
     // Get the openai api key from secrets manager
     let openai_secret = fetch_openai_secret(app_context).await?;

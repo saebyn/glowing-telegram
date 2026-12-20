@@ -1,10 +1,9 @@
 use aws_config::{BehaviorVersion, meta::region::RegionProviderChain};
-use aws_sdk_dynamodb::types::AttributeValue;
 use figment::{Figment, providers::Env};
+use gt_ingestion_state::{Client, TranscriptionMetadata};
 use serde::Deserialize;
 use std::env;
 
-mod dynamodb;
 pub mod whisper;
 
 use whisper::{WhisperModel, WhisperOptions};
@@ -13,7 +12,7 @@ use whisper::{WhisperModel, WhisperOptions};
 struct Config {
     input_bucket: String,
 
-    dynamodb_table: String,
+    ingestion_state_function_arn: String,
 
     aws_endpoint_url: Option<String>,
 
@@ -70,63 +69,22 @@ async fn main() {
         .force_path_style(true)
         .build();
     let s3 = aws_sdk_s3::Client::from_conf(s3_config);
-    let dynamodb = aws_sdk_dynamodb::Client::new(&aws_config);
-
-    // Get silence data from DynamoDB
-    let (silence_segments, duration) = match dynamodb::get_item_from_dynamodb(
-        &dynamodb,
-        &config.dynamodb_table,
-        &item_key,
-    )
-    .await
-    {
-        Ok(item) => {
-            let segments = match dynamodb::get_silence_data_from_item(&item) {
-                Ok(segments) => {
-                    tracing::info!(
-                        "Retrieved {} silence segments",
-                        segments.len()
-                    );
-                    segments
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to extract silence data: {}. Using default transcription.",
-                        e
-                    );
-                    Vec::new()
-                }
-            };
-
-            let duration = match dynamodb::get_duration_from_item(&item) {
-                Ok(duration) => {
-                    tracing::info!("Retrieved duration: {} seconds", duration);
-                    Some(duration)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to extract duration: {}. Using no duration limit.",
-                        e
-                    );
-                    None
-                }
-            };
-
-            (segments, duration)
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to retrieve item from DynamoDB: {}. Using default transcription.",
-                e
-            );
-            (Vec::new(), None)
-        }
-    };
+    let state = Client::new(
+        aws_sdk_lambda::Client::new(&aws_config),
+        config.ingestion_state_function_arn,
+    );
+    let metadata = state
+        .get_transcription_metadata(&item_key)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Transcribing without timing metadata");
+            TranscriptionMetadata::default()
+        });
 
     // Convert silence to clip timestamps
     let clip_timestamps = whisper::convert_silence_to_clip_timestamps(
-        &silence_segments,
-        duration,
+        &metadata.silence,
+        metadata.duration,
     );
     tracing::info!("Using clip_timestamps: {}", clip_timestamps);
 
@@ -163,17 +121,8 @@ async fn main() {
     .await
     .expect("failed to run whisper");
 
-    // write output to dynamodb
-    dynamodb
-        .update_item()
-        .table_name(config.dynamodb_table.clone())
-        .key("key", AttributeValue::S(item_key.clone()))
-        .update_expression("SET transcription = :t")
-        .expression_attribute_values(
-            ":t",
-            dynamodb::convert_transcription_to_attributevalue(whisper_output),
-        )
-        .send()
+    state
+        .save_transcription(&item_key, whisper_output)
         .await
-        .expect("failed to write to dynamodb");
+        .expect("failed to persist transcription");
 }

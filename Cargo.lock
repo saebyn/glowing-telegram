@@ -195,10 +195,12 @@ name = "audio_transcriber"
 version = "0.1.0"
 dependencies = [
  "aws-config",
- "aws-sdk-dynamodb",
+ "aws-sdk-lambda",
  "aws-sdk-s3",
+ "axum",
  "chrono",
  "figment",
+ "gt_ingestion_state",
  "serde",
  "serde_json",
  "tempfile",
@@ -209,7 +211,6 @@ dependencies = [
  "tokio-test",
  "tracing",
  "tracing-subscriber",
- "types",
 ]
 
 [[package]]
