@@ -92,7 +92,13 @@ export default class AppStack extends cdk.Stack {
       },
     );
 
-    const ingestionState = createIngestionState(this, dataStore.videoMetadataTable, tagOrDigest);
+    const ingestionState = createIngestionState(this, {
+      table: dataStore.videoMetadataTable,
+      vpc,
+      databaseEndpoint: dataStore.vectorDatabase.clusterEndpoint.hostname,
+      databaseSecret: dataStore.vectorDatabaseSecret,
+      tagOrDigest,
+    });
 
     const audioTranscriber = new AudioTranscriberJobConstruct(
       this,
@@ -113,9 +119,7 @@ export default class AppStack extends cdk.Stack {
     });
 
     const embeddingService = new EmbeddingServiceConstruct(this, 'EmbeddingService', {
-      videoMetadataTable: dataStore.videoMetadataTable,
-      vectorDatabase: dataStore.vectorDatabase,
-      vectorDatabaseSecret: dataStore.vectorDatabaseSecret,
+      ingestionState,
       openaiSecret,
       jobQueue: batchEnvironment.cpuJobQueue,
       tagOrDigest,
@@ -300,20 +304,39 @@ export default class AppStack extends cdk.Stack {
   }
 }
 
-// AppStack owns the GT adapter. Both processing constructs consume its IFunction.
+// AppStack owns the GT adapter. Processing constructs consume its IFunction.
 export function createIngestionState(
   scope: Construct,
-  table: cdk.aws_dynamodb.ITable,
-  tagOrDigest?: string,
+  props: {
+    table: cdk.aws_dynamodb.ITable;
+    vpc: ec2.Vpc;
+    databaseEndpoint: string;
+    databaseSecret: secretsmanager.ISecret;
+    tagOrDigest?: string;
+  },
 ): cdk.aws_lambda.IFunction {
+  const { table, vpc, databaseEndpoint, databaseSecret, tagOrDigest } = props;
+  const privateSubnets = { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS };
+  vpc.addGatewayEndpoint('IngestionDynamoDB', {
+    service: ec2.GatewayVpcEndpointAwsService.DYNAMODB,
+    subnets: [privateSubnets],
+  });
   const state = new ServiceLambda(scope, 'RecordingIngestionState', {
     repository: 'ingestion-state-lambda',
     tagOrDigest: tagOrDigest || undefined,
     lambdaOptions: {
       timeout: cdk.Duration.minutes(1),
-      environment: { METADATA_TABLE_NAME: table.tableName },
+      vpc,
+      vpcSubnets: privateSubnets,
+      environment: {
+        METADATA_TABLE_NAME: table.tableName,
+        DATABASE_ENDPOINT: databaseEndpoint,
+        DATABASE_NAME: 'vectors',
+        DATABASE_SECRET_ARN: databaseSecret.secretArn,
+      },
     },
   });
+  databaseSecret.grantRead(state.lambda);
   table.grantReadWriteData(state.lambda);
   return state.lambda;
 }

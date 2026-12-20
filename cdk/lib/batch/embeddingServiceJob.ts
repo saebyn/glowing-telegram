@@ -2,8 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 
 import * as batch from 'aws-cdk-lib/aws-batch';
-import type * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
-import type * as rds from 'aws-cdk-lib/aws-rds';
+import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
@@ -12,9 +11,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface EmbeddingServiceConstructProps {
-  videoMetadataTable: dynamodb.ITable;
-  vectorDatabase: rds.IDatabaseCluster;
-  vectorDatabaseSecret: secretsmanager.ISecret;
+  ingestionState: lambda.IFunction;
   openaiSecret: secretsmanager.ISecret;
 
   jobQueue: batch.IJobQueue;
@@ -47,9 +44,7 @@ export default class EmbeddingServiceConstruct extends Construct {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
 
-    props.videoMetadataTable.grantReadData(jobRole);
-    props.vectorDatabase.grantConnect(jobRole, 'postgres');
-    props.vectorDatabaseSecret.grantRead(jobRole);
+    props.ingestionState.grantInvoke(jobRole);
     props.openaiSecret.grantRead(jobRole);
 
     const repo = ecr.Repository.fromRepositoryName(
@@ -77,11 +72,7 @@ export default class EmbeddingServiceConstruct extends Construct {
         command: ['process', 'Ref::video_key'],
         image: ecs.ContainerImage.fromEcrRepository(repo, props.tagOrDigest || 'latest'),
         environment: {
-          DYNAMODB_TABLE: props.videoMetadataTable.tableName,
-          DATABASE_SECRET_ARN: props.vectorDatabaseSecret.secretArn,
-          DATABASE_ENDPOINT: props.vectorDatabase.clusterEndpoint.hostname,
-          DATABASE_PORT: '5432',
-          DATABASE_NAME: 'vectors',
+          INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
           OPENAI_SECRET_ARN: props.openaiSecret.secretArn,
           OPENAI_MODEL: 'text-embedding-3-small',
         },

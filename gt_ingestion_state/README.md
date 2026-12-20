@@ -12,12 +12,20 @@ The interface supports these operations:
 
 | Operation | Request fields | Successful response fields |
 | --- | --- | --- |
+| `get_embedding_input` | `recording_id` | `input` containing transcription text, optional structured summary and previously embedded text |
+| `save_embeddings` | `recording_id`, `results` | No additional fields |
 | `get_ingestion_versions` | `recording_id` | `versions` mapping processing steps to version strings |
 | `save_video_ingestion_results` | `recording_id`, `results` | No additional fields |
 | `get_transcription_metadata` | `recording_id` | `metadata` containing `silence` and optional `duration` in seconds |
 | `save_transcription` | `recording_id`, `transcription` | No additional fields |
 | `get_transcription` | `recording_id` | `transcription` |
 | `save_summary` | `recording_id`, `summary` | No additional fields |
+
+The embedding worker compares exact input strings independently against
+`existing.transcription` and `existing.summary`. Missing vectors have no
+previous text. Each supplied result pairs the input `content` with a `vector`
+of floats. The host saves supplied results together, preserves omitted types
+and resolves recording associations internally.
 
 The video worker compares stored versions with its own step versions before
 downloading the recording. A new recording returns an empty map. Lookup
