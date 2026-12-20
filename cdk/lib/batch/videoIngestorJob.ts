@@ -72,7 +72,7 @@ export default class VideoIngestorConstruct extends Construct {
         assignPublicIp: true,
         jobRole,
         executionRole,
-        command: ['Ref::key'],
+        command: ['Ref::recording_id', 'Ref::input_key', 'Ref::output_key', 'Ref::speech_track_number'],
         image: ecs.ContainerImage.fromEcrRepository(repo, props.tagOrDigest || 'latest'),
         environment: {
           INPUT_BUCKET: props.videoArchiveBucket.bucketName,
@@ -82,7 +82,6 @@ export default class VideoIngestorConstruct extends Construct {
           AUDIO_PREFIX: 'audio',
           PEAKS_PREFIX: 'peaks',
           INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
-          SPEECH_TRACK_NUMBER: '1', // as of 2025-08-03, this is now track 1 instead of 2
           NOISE_TOLERANCE: '0.004',
           SILENCE_DURATION: '30',
         },
@@ -96,9 +95,6 @@ export default class VideoIngestorConstruct extends Construct {
     this.jobDefinition = new batch.EcsJobDefinition(this, 'JobDefinition', {
       container: containerDefinition,
       timeout: cdk.Duration.minutes(45),
-      parameters: {
-        key: '<key>',
-      },
       retryAttempts: 1,
     });
   }

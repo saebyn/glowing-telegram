@@ -34,8 +34,6 @@ struct Config {
 
     ingestion_state_function_arn: String,
 
-    // The track number of the audio to extract
-    speech_track_number: u32,
     // Input audio volume is less or equal to a noise tolerance value
     noise_tolerance: f64,
     // Minimum detected noise duration
@@ -62,20 +60,26 @@ async fn main() {
     // Read configuration from environment variables with figment
     let config = load_config().expect("failed to load config");
 
-    // Parse command line arguments
-    let args: Vec<String> = env::args().collect();
-
-    let input_key = args[1].clone();
-
-    tracing::info!("Processing video with key: {}", input_key);
-
-    let current_versions = current_step_versions();
+    let args: Vec<_> = env::args().skip(1).collect();
+    let [recording_id, input_key, output_key, track] = args.as_slice() else {
+        panic!(
+            "Usage: video_ingestor <recording_id> <input_key> <output_key> <speech_track_number>"
+        );
+    };
+    let speech_track_number =
+        track.parse::<u32>().expect("invalid speech track number");
+    let current_versions = recording_versions(
+        recording_id,
+        input_key,
+        output_key,
+        speech_track_number,
+    );
     let state = Client::new(
         aws_sdk_lambda::Client::new(&aws_config),
         config.ingestion_state_function_arn,
     );
     let stored_versions = state
-        .get_ingestion_versions(&input_key)
+        .get_ingestion_versions(recording_id)
         .await
         .expect("failed to retrieve ingestion versions");
     let plan =
@@ -110,7 +114,7 @@ async fn main() {
     let input_video_file_path = download_s3_object_to_tempfile(
         &aws_config,
         &config.input_bucket,
-        &input_key,
+        input_key,
     )
     .await;
 
@@ -134,7 +138,7 @@ async fn main() {
         };
         let audio_stdout = audio_extraction::extract(
             &input_video_file_path,
-            config.speech_track_number,
+            speech_track_number,
         )
         .expect("failed to extract audio");
         save_stdio_to_file(audio_stdout, &audio_temp_file_path)
@@ -153,7 +157,7 @@ async fn main() {
                 .clone()
                 .expect("audio temp file path missing"),
             config.output_bucket.clone(),
-            input_key.clone(),
+            output_key.clone(),
         ))
     } else {
         None
@@ -165,7 +169,7 @@ async fn main() {
             config.keyframes_prefix.clone(),
             input_video_file_path.clone(),
             config.output_bucket.clone(),
-            input_key.clone(),
+            output_key.clone(),
         ))
     } else {
         None
@@ -180,7 +184,7 @@ async fn main() {
     let silence_handle = if plan.should_run_silence {
         Some(do_silence_detection_task(
             input_video_file_path.clone(),
-            config.speech_track_number,
+            speech_track_number,
             config.noise_tolerance,
             config.silence_duration,
         ))
@@ -205,7 +209,8 @@ async fn main() {
             config.transcode_prefix.clone(),
             input_video_file_path.clone(),
             config.output_bucket.clone(),
-            input_key.clone(),
+            output_key.clone(),
+            current_versions[STEP_TRANSCODE_HLS].clone(),
             source_video_frame_count,
         ))
     } else {
@@ -220,7 +225,7 @@ async fn main() {
                 .clone()
                 .expect("audio temp file path missing"),
             config.output_bucket.clone(),
-            input_key.clone(),
+            output_key.clone(),
         ))
     } else {
         None
@@ -252,15 +257,20 @@ async fn main() {
     };
 
     let results = VideoIngestionResults {
-        metadata: metadata_result.map(versioned(STEP_VERSION_METADATA)),
-        audio: audio_result.map(versioned(STEP_VERSION_AUDIO_UPLOAD)),
-        keyframes: keyframes_result.map(versioned(STEP_VERSION_KEYFRAMES)),
-        silence: silence_result.map(versioned(STEP_VERSION_SILENCE)),
-        transcode: transcode_result.map(versioned(STEP_VERSION_TRANSCODE_HLS)),
-        peaks: peaks_result.map(versioned(STEP_VERSION_PEAKS)),
+        metadata: metadata_result
+            .map(versioned(&current_versions[STEP_METADATA])),
+        audio: audio_result
+            .map(versioned(&current_versions[STEP_AUDIO_UPLOAD])),
+        keyframes: keyframes_result
+            .map(versioned(&current_versions[STEP_KEYFRAMES])),
+        silence: silence_result
+            .map(versioned(&current_versions[STEP_SILENCE])),
+        transcode: transcode_result
+            .map(versioned(&current_versions[STEP_TRANSCODE_HLS])),
+        peaks: peaks_result.map(versioned(&current_versions[STEP_PEAKS])),
     };
     state
-        .save_video_ingestion_results(&input_key, results)
+        .save_video_ingestion_results(recording_id, results)
         .await
         .expect("failed to persist video ingestion results");
 }
@@ -389,6 +399,41 @@ fn current_step_versions() -> HashMap<String, String> {
     .collect()
 }
 
+// Preserve existing GT versions for archive-key IDs and audio index 1.
+// Changing a source or destination must not reuse stale objects. Only
+// speech-derived steps depend on the chosen track.
+fn recording_versions(
+    id: &str,
+    input: &str,
+    output: &str,
+    track: u32,
+) -> HashMap<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut versions = current_step_versions();
+    for (step, version) in &mut versions {
+        let uses_output = matches!(
+            step.as_str(),
+            STEP_AUDIO_UPLOAD
+                | STEP_KEYFRAMES
+                | STEP_TRANSCODE_HLS
+                | STEP_PEAKS
+        );
+        let uses_track = matches!(
+            step.as_str(),
+            STEP_AUDIO_UPLOAD | STEP_SILENCE | STEP_PEAKS
+        );
+        let destination = if uses_output { output } else { id };
+        let index = if uses_track { track } else { 1 };
+        if input != id || destination != id || index != 1 {
+            let settings = serde_json::to_vec(&(input, destination, index))
+                .expect("serialize processing settings");
+            let digest = hex::encode(Sha256::digest(settings));
+            *version = format!("{version}-{digest}");
+        }
+    }
+    versions
+}
+
 fn build_ingestion_version_plan(
     stored_versions: &HashMap<String, String>,
     current_versions: &HashMap<String, String>,
@@ -419,12 +464,12 @@ fn upload_audio_to_s3(
     audio_prefix: String,
     audio_temp_file_path: String,
     output_bucket: String,
-    input_key: String,
+    output_base: String,
 ) -> tokio::task::JoinHandle<String> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
     tokio::spawn(async move {
-        let output_key = format!("{audio_prefix}/{input_key}");
+        let output_key = format!("{audio_prefix}/{output_base}");
 
         s3_client
             .put_object()
@@ -465,7 +510,7 @@ fn do_keyframes_extraction_task(
     keyframes_prefix: String,
     temp_file_path: String,
     output_bucket: String,
-    input_key: String,
+    output_base: String,
 ) -> tokio::task::JoinHandle<Vec<String>> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
     tokio::spawn(async move {
@@ -489,8 +534,9 @@ fn do_keyframes_extraction_task(
                 .expect("failed to convert keyframe filename to string")
                 .to_string();
 
-            let keyframe_key =
-                format!("{keyframes_prefix}/{input_key}/{keyframe_basename}");
+            let keyframe_key = format!(
+                "{keyframes_prefix}/{output_base}/{keyframe_basename}"
+            );
 
             tracing::info!(
                 "Uploading keyframe: {} to {}",
@@ -555,7 +601,8 @@ fn do_transcode_task(
     transcode_prefix: String,
     input_video_file_path: String,
     output_bucket: String,
-    input_key: String,
+    output_base: String,
+    version: String,
     source_video_frame_count: u64,
 ) -> tokio::task::JoinHandle<HlsUpload> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
@@ -582,9 +629,8 @@ fn do_transcode_task(
 
         // A new step version publishes at new URLs so cached segments cannot
         // be mixed with the output of an earlier transcode version.
-        let output_prefix = format!(
-            "{transcode_prefix}/{input_key}/{STEP_VERSION_TRANSCODE_HLS}"
-        );
+        let output_prefix =
+            format!("{transcode_prefix}/{output_base}/{version}");
         let mut transcode_keys = Vec::new();
 
         // Upload every segment before publishing a playlist that references it.
@@ -656,7 +702,7 @@ fn do_audio_peaks_task(
     peaks_prefix: String,
     audio_temp_file_path: String,
     output_bucket: String,
-    input_key: String,
+    output_base: String,
 ) -> tokio::task::JoinHandle<String> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
@@ -674,7 +720,7 @@ fn do_audio_peaks_task(
         let json_bytes =
             serde_json::to_vec(&json).expect("failed to serialize peaks");
 
-        let output_key = format!("{peaks_prefix}/{input_key}.json");
+        let output_key = format!("{peaks_prefix}/{output_base}.json");
 
         tracing::info!("Uploading audio peaks to {}", output_key);
 
@@ -695,6 +741,46 @@ fn do_audio_peaks_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_gt_versions_remain_current_and_track_changes_only_refresh_speech()
+     {
+        let gt = recording_versions("r", "r", "r", 1);
+        assert_eq!(gt, current_step_versions());
+        let changed = recording_versions("r", "r", "r", 0);
+        let plan = build_ingestion_version_plan(&gt, &changed);
+        assert!(
+            plan.should_run_audio_upload
+                && plan.should_run_silence
+                && plan.should_run_peaks
+        );
+        assert!(
+            !plan.should_run_keyframes
+                && !plan.should_run_metadata
+                && !plan.should_run_transcode_hls
+        );
+    }
+
+    #[test]
+    fn changing_output_refreshes_artifacts_and_changing_source_refreshes_everything()
+     {
+        let original = recording_versions("id", "input", "out", 2);
+        let moved = recording_versions("id", "input", "elsewhere", 2);
+        assert_eq!(original[STEP_METADATA], moved[STEP_METADATA]);
+        assert_eq!(original[STEP_SILENCE], moved[STEP_SILENCE]);
+        for step in [
+            STEP_AUDIO_UPLOAD,
+            STEP_KEYFRAMES,
+            STEP_TRANSCODE_HLS,
+            STEP_PEAKS,
+        ] {
+            assert_ne!(original[step], moved[step]);
+        }
+        let replaced = recording_versions("id", "new", "out", 2);
+        for (step, version) in original {
+            assert_ne!(version, replaced[&step]);
+        }
+    }
 
     #[test]
     fn source_metadata_publishes_exact_count_without_hls() {

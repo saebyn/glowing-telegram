@@ -26,9 +26,11 @@ The interface supports these operations:
 | `get_transcription` | `recording_id` | `transcription` |
 | `save_summary` | `recording_id`, `summary` | No additional fields |
 
-Step Functions invokes the first five operations directly. It lists S3 objects
-under the returned prefix, saves the count before parallel processing and
-associates each recording after its video job succeeds. The sequential loop
+The GT parent workflow reads the stream prefix, lists S3 objects and saves
+the count. It passes the archive key as the recording ID, input key and
+output key, along with speech track 1, to the processing workflow and waits
+for completion. The child associates each recording after its video job
+succeeds. The sequential loop
 reads the audio key and duration together and saves the current start time
 in seconds before transcription. The iterator, duration arithmetic and rolling
 context stay in the workflow. The host must fail a lookup when required
@@ -44,6 +46,13 @@ The video worker compares stored versions with its own step versions before
 downloading the recording. A new recording returns an empty map. Lookup
 errors fail the job. When every step is current, the worker exits immediately.
 An HLS refresh also refreshes source metadata and the exact video frame count.
+
+Existing GT inputs keep their original version strings. For other inputs,
+affected step versions include a digest of their source, destination and
+audio selection. A track change refreshes audio, peaks and silence. A changed
+output key refreshes published media. A changed source key refreshes every
+step. Replacing bytes under the same source key still requires explicit
+invalidation.
 
 Each supplied result carries its own `version` and `value`. The host updates
 these together and leaves omitted steps untouched. A peaks-only save looks

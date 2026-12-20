@@ -1,3 +1,5 @@
+import jsonata = require('jsonata');
+import type { StreamIngestionInput } from '@saebyn/glowing-telegram-cdk-constructs';
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as batch from 'aws-cdk-lib/aws-batch';
@@ -159,26 +161,94 @@ test('moves DynamoDB access to the state Lambda and scopes the summarizer invoke
   }
 });
 
-test('routes workflow persistence through the adapter and preserves worker inputs', () => {
+function workflows() {
   const template = synthesizeIngestion();
   const { state } = ingestionFunctions(template);
   const machines = template.findResources('AWS::StepFunctions::StateMachine');
-  const definitionString = Object.values(machines)[0].Properties.DefinitionString;
-  const machine = Object.values(machines)[0].Properties;
-  const grants = roleStatements(template, machine.RoleArn['Fn::GetAtt'][0]);
-  expect(JSON.stringify(grants)).not.toContain('dynamodb:');
-  const invokes = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
-  expect(JSON.stringify(invokes)).toContain(state);
-  expect(JSON.stringify(definitionString)).not.toMatch(/dynamodb/i);
-  const definition = JSON.parse(definitionString['Fn::Join'][1]
-    .map((part: unknown) => typeof part === 'string' ? part : JSON.stringify(part).includes(state) ? 'adapter' : 'resource-token')
-    .join(''));
-  const states = definition.States;
-  const recordingId = 'States.ArrayGetItem($.videoKeys, $.iterator.index)';
+  const definitions = Object.entries(machines).map(([id, { Properties: machine }]) => {
+    const grants = roleStatements(template, machine.RoleArn['Fn::GetAtt'][0]);
+    const definition = JSON.parse(machine.DefinitionString['Fn::Join'][1]
+      .map((part: unknown) => typeof part === 'string' ? part : JSON.stringify(part).includes(state) ? 'adapter' : 'resource-token')
+      .join(''));
+    expect(JSON.stringify([grants, definition])).not.toMatch(/dynamodb/i);
+    expect(JSON.stringify(grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction')))).toContain(state);
+    return { id, grants, states: definition.States };
+  });
+  expect(definitions).toHaveLength(2);
+  const parent = definitions.find(d => d.states['Prepare recordings'])!;
+  const child = definitions.find(d => d.states['Initialize processing'])!;
+  return { parent, child };
+}
+
+function evaluate(expression: string, input: unknown) {
+  return jsonata(expression.slice(2, -2)).evaluate({}, { states: { input } });
+}
+
+test('GT lists in playback order and waits for the child with only the shared input', async () => {
+  const { parent, child } = workflows();
+  const start = parent.states['Process recordings'];
+  expect(start.Resource).toContain('states:startExecution.sync:2');
+  expect(start.Parameters.Input).toEqual({
+    'stream_id.$': '$.stream_id', 'recordings.$': '$.recordings',
+    'initial_context.$': '$.initial_context', 'speech_track_number.$': '$.speech_track_number',
+  });
+  expect(JSON.stringify(parent.grants)).toContain(child.id);
+  expect(JSON.stringify(parent.grants)).not.toContain('batch:SubmitJob');
+  expect(JSON.stringify(child.grants)).not.toContain('s3:ListBucket');
+  const prepare = parent.states['Prepare recordings'].Output;
+  expect(prepare.speech_track_number).toBe(1);
+  for (const keys of [['only'], ['z', 'a']]) {
+    const input = { listResult: { Contents: keys.map(Key => ({ Key })) } };
+    expect(await evaluate(prepare.recordings, input)).toEqual(keys.map(key => ({
+      recording_id: key, input_key: key, output_key: key,
+    })));
+    expect(await evaluate(prepare.count, input)).toBe(keys.length);
+  }
+});
+
+test('processing validates identifiers and destinations before processing and defaults context', async () => {
+  const { child: { states } } = workflows();
+  const item = { recording_id: 'id', input_key: 'source', output_key: 'destination' };
+  const input: StreamIngestionInput = { stream_id: 's', speech_track_number: 0, recordings: [item] };
+  const condition = states['Validate processing input'].Choices[0].Condition;
+  expect(await evaluate(condition, input)).toBe(true);
+  expect(await evaluate(condition, {
+    ...input, recordings: [item, { ...item, recording_id: 'b', output_key: 'b' }],
+  })).toBe(true);
+  for (const override of [
+    { initial_context: { transcription: 42 } }, { initial_context: 'invalid' },
+    { stream_id: '' }, { speech_track_number: -1 }, { speech_track_number: 0.5 },
+    { recordings: [] }, { recordings: [{ ...item, input_key: '' }] },
+    { recordings: [item, { ...item, recording_id: 'other' }] },
+    { recordings: [item, { ...item, output_key: 'other' }] },
+  ]) {
+    expect(await evaluate(condition, { ...input, ...override })).toBe(false);
+  }
+  const context = states['Initialize processing'].Output.context;
+  expect(await evaluate(context.transcription, input)).toBe('');
+  expect(await evaluate(context.summarization, { ...input, initial_context: { summarization: 'seed' } })).toBe('seed');
+});
+
+test('routes workflow persistence through the adapter and preserves worker inputs', () => {
+  const { parent, child: { states } } = workflows();
+  const recordingId = '$.current.item.recording_id';
+  const map = states['Ingest all videos'];
+  expect(map.ItemsPath).toBe('$.recordings');
+  expect(map.ItemSelector).toEqual({
+    'recording_id.$': '$$.Map.Item.Value.recording_id',
+    'input_key.$': '$$.Map.Item.Value.input_key',
+    'output_key.$': '$$.Map.Item.Value.output_key',
+    'speech_track_number.$': "States.Format('{}', $.speech_track_number)",
+    'stream_id.$': '$.stream_id',
+  });
+  expect(map.Next).toBe('Invalidate CloudFront Distribution');
+  expect(states[map.Next].Next).toBe('Loop over Videos');
+  expect(states['Loop over Videos'].Choices[0].Next).toBe('Select recording');
+  expect(states['Select recording'].Parameters['item.$']).toBe('States.ArrayGetItem($.recordings, $.iterator.index)');
   const parallel = states['Ingest all videos'].ItemProcessor.States;
-  const source = states['Get stream ingestion source'];
+  const source = parent.states['Get stream ingestion source'];
   const info = states['Get recording ingestion info'];
-  const count = states['Set recording count'];
+  const count = parent.states['Set recording count'];
   const association = parallel['Associate recording'];
   const position = states['Set recording start time'];
   for (const call of [source, info, count, association, position]) {
@@ -189,14 +259,20 @@ test('routes workflow persistence through the adapter and preserves worker input
     operation: 'get_stream_ingestion_source', 'stream_id.$': '$.stream_id',
   });
   expect(source.ResultSelector).toEqual({ 'prefix.$': '$.Payload.source.prefix' });
-  expect(states['List video objects'].Parameters['Prefix.$']).toBe('$.source.prefix');
+  expect(parent.states['List video objects'].Parameters['Prefix.$']).toBe('$.source.prefix');
   expect(count.Parameters.Payload).toEqual({
     operation: 'set_recording_count', 'stream_id.$': '$.stream_id', 'count.$': '$.count',
   });
-  expect(count.Next).toBe('Ingest all videos');
+  expect(count.Next).toBe('Process recordings');
+  expect(parallel['Check object storage class'].Parameters['Key.$']).toBe('$.input_key');
+  expect(parallel['Initiate Glacier restore'].Parameters['Key.$']).toBe('$.input_key');
+  expect(parallel['Ingest Video'].Parameters.Parameters).toEqual({
+    'recording_id.$': '$.recording_id', 'input_key.$': '$.input_key',
+    'output_key.$': '$.output_key', 'speech_track_number.$': '$.speech_track_number',
+  });
   expect(parallel['Ingest Video'].Next).toBe('Associate recording');
   expect(association.Parameters.Payload).toEqual({
-    operation: 'associate_recording', 'stream_id.$': '$.stream_id', 'recording_id.$': '$.key',
+    operation: 'associate_recording', 'stream_id.$': '$.stream_id', 'recording_id.$': '$.recording_id',
   });
   expect(info.Parameters.Payload).toEqual({
     operation: 'get_recording_ingestion_info', 'recording_id.$': recordingId,
@@ -264,6 +340,7 @@ test.each(['audio-transcription', 'video-ingestor'])('%s invokes the shared stat
   }
   expect(JSON.stringify(grants)).toContain('s3:GetObject');
   if (image === 'video-ingestor') {
+    expect(container.Command).toEqual(['Ref::recording_id', 'Ref::input_key', 'Ref::output_key', 'Ref::speech_track_number']);
     expect(JSON.stringify(grants)).toContain('s3:PutObject');
     expect(JSON.stringify(grants)).toContain('video-archive');
     expect(JSON.stringify(grants)).toContain('media-output');
