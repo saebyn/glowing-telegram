@@ -15,10 +15,12 @@ use std::collections::HashMap;
 
 mod embeddings;
 mod video;
+mod workflow;
 
 #[derive(Debug, Deserialize)]
 struct Config {
     metadata_table_name: String,
+    streams_table_name: String,
     #[serde(flatten)]
     database: gt_postgres::PostgresConfig,
 }
@@ -71,6 +73,33 @@ async fn handler(
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
     match event.payload {
+        Request::GetStreamIngestionSource { stream_id } => {
+            let source = workflow::source(app_context, stream_id).await?;
+            Ok(Response::GetStreamIngestionSource { source })
+        }
+        Request::SetRecordingCount { stream_id, count } => {
+            workflow::set_count(app_context, stream_id, count).await?;
+            Ok(Response::SetRecordingCount {})
+        }
+        Request::AssociateRecording {
+            stream_id,
+            recording_id,
+        } => {
+            workflow::associate(app_context, stream_id, recording_id).await?;
+            Ok(Response::AssociateRecording {})
+        }
+        Request::GetRecordingIngestionInfo { recording_id } => {
+            let info = workflow::info(app_context, recording_id).await?;
+            Ok(Response::GetRecordingIngestionInfo { info })
+        }
+        Request::SetRecordingStartTime {
+            recording_id,
+            start_time,
+        } => {
+            workflow::set_start_time(app_context, recording_id, start_time)
+                .await?;
+            Ok(Response::SetRecordingStartTime {})
+        }
         Request::GetEmbeddingInput { recording_id } => {
             let input = embeddings::input(app_context, recording_id).await?;
             Ok(Response::GetEmbeddingInput {
@@ -153,13 +182,16 @@ async fn recording(
         .ok_or(ErrorResponse("ItemNotFound", "Video clip not found"))
 }
 
-// A bad duration must not discard usable silence intervals, or vice versa.
-fn timing(item: &HashMap<String, AttributeValue>) -> TranscriptionMetadata {
-    let duration = item
-        .get("metadata")
+fn recording_duration(item: &HashMap<String, AttributeValue>) -> Option<f64> {
+    item.get("metadata")
         .and_then(|v| v.as_m().ok())
         .and_then(|m| m.get("format")?.as_m().ok())
-        .and_then(|m| m.get("duration")?.as_n().ok()?.parse().ok());
+        .and_then(|m| m.get("duration")?.as_n().ok()?.parse().ok())
+}
+
+// A bad duration must not discard usable silence intervals, or vice versa.
+fn timing(item: &HashMap<String, AttributeValue>) -> TranscriptionMetadata {
+    let duration = recording_duration(item);
     let silence = item
         .get("silence")
         .and_then(|v| v.as_l().ok())

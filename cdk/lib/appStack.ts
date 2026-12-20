@@ -94,6 +94,7 @@ export default class AppStack extends cdk.Stack {
 
     const ingestionState = createIngestionState(this, {
       table: dataStore.videoMetadataTable,
+      streamsTable: dataStore.streamsTable,
       vpc,
       databaseEndpoint: dataStore.vectorDatabase.clusterEndpoint.hostname,
       databaseSecret: dataStore.vectorDatabaseSecret,
@@ -144,8 +145,6 @@ export default class AppStack extends cdk.Stack {
       embeddingServiceJob: embeddingService.jobDefinition,
       cpuBatchJobQueue: batchEnvironment.cpuJobQueue,
       gpuBatchJobQueue: batchEnvironment.gpuJobQueue,
-      videoMetadataTable: dataStore.videoMetadataTable,
-      streamsTable: dataStore.streamsTable,
       videoArchive: dataStore.videoArchive,
       openaiSecret,
       mediaDistribution: mediaServe.distribution,
@@ -309,6 +308,7 @@ export function createIngestionState(
   scope: Construct,
   props: {
     table: cdk.aws_dynamodb.ITable;
+    streamsTable: cdk.aws_dynamodb.ITable;
     vpc: ec2.Vpc;
     databaseEndpoint: string;
     databaseSecret: secretsmanager.ISecret;
@@ -330,6 +330,7 @@ export function createIngestionState(
       vpcSubnets: privateSubnets,
       environment: {
         METADATA_TABLE_NAME: table.tableName,
+        STREAMS_TABLE_NAME: props.streamsTable.tableName,
         DATABASE_ENDPOINT: databaseEndpoint,
         DATABASE_NAME: 'vectors',
         DATABASE_SECRET_ARN: databaseSecret.secretArn,
@@ -338,5 +339,6 @@ export function createIngestionState(
   });
   databaseSecret.grantRead(state.lambda);
   table.grantReadWriteData(state.lambda);
+  props.streamsTable.grant(state.lambda, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
   return state.lambda;
 }

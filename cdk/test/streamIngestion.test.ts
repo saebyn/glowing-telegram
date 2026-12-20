@@ -30,6 +30,7 @@ function synthesizeIngestion(): Template {
     subnetConfiguration: [{ name: 'Private', subnetType: cdk.aws_ec2.SubnetType.PRIVATE_WITH_EGRESS }],
   });
   const state = createIngestionState(stack, {
+    streamsTable: table('Streams', 'streams'),
     table: metadata, vpc, databaseEndpoint: 'db.internal',
     databaseSecret: new secretsmanager.Secret(stack, 'DatabaseSecret'),
     tagOrDigest: 'test-tag',
@@ -66,8 +67,6 @@ function synthesizeIngestion(): Template {
     embeddingServiceJob: embedding.jobDefinition,
     cpuBatchJobQueue,
     gpuBatchJobQueue: queue('gpu'),
-    videoMetadataTable: metadata,
-    streamsTable: table('Streams', 'streams'),
     videoArchive,
     openaiSecret,
     mediaDistribution: new cloudfront.Distribution(stack, 'Media', {
@@ -114,6 +113,7 @@ test('configures the state Lambda and passes its ARN to the summarizer', () => {
     Timeout: 60,
     Environment: { Variables: {
       METADATA_TABLE_NAME: 'video-metadata',
+      STREAMS_TABLE_NAME: 'streams',
       OPENAI_SECRET_ARN: Match.absent(),
       RUST_LOG: 'info',
     } },
@@ -142,7 +142,7 @@ test('moves DynamoDB access to the state Lambda and scopes the summarizer invoke
   expect(stateGrants).toContain('dynamodb:GetItem');
   expect(stateGrants).toContain('dynamodb:UpdateItem');
   expect(stateGrants).toContain('table/video-metadata');
-  expect(stateGrants).not.toContain('table/streams');
+  expect(stateGrants).toContain('table/streams');
   expect(stateGrants).toContain('DatabaseSecret');
   expect(stateGrants).not.toContain('openai-AbCdEf');
   expect(summaryGrants).not.toContain('dynamodb:');
@@ -159,18 +159,70 @@ test('moves DynamoDB access to the state Lambda and scopes the summarizer invoke
   }
 });
 
-test('preserves the summarization Step Functions contract without routing state operations through it', () => {
+test('routes workflow persistence through the adapter and preserves worker inputs', () => {
   const template = synthesizeIngestion();
   const { state } = ingestionFunctions(template);
   const machines = template.findResources('AWS::StepFunctions::StateMachine');
   const definitionString = Object.values(machines)[0].Properties.DefinitionString;
-  expect(JSON.stringify(definitionString)).not.toContain(state);
+  const machine = Object.values(machines)[0].Properties;
+  const grants = roleStatements(template, machine.RoleArn['Fn::GetAtt'][0]);
+  expect(JSON.stringify(grants)).not.toContain('dynamodb:');
+  const invokes = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
+  expect(JSON.stringify(invokes)).toContain(state);
+  expect(JSON.stringify(definitionString)).not.toMatch(/dynamodb/i);
   const definition = JSON.parse(definitionString['Fn::Join'][1]
-    .map((part: unknown) => typeof part === 'string' ? part : 'resource-token')
+    .map((part: unknown) => typeof part === 'string' ? part : JSON.stringify(part).includes(state) ? 'adapter' : 'resource-token')
     .join(''));
-  const task = definition.States['Summarize Transcription'];
+  const states = definition.States;
+  const recordingId = 'States.ArrayGetItem($.videoKeys, $.iterator.index)';
+  const parallel = states['Ingest all videos'].ItemProcessor.States;
+  const source = states['Get stream ingestion source'];
+  const info = states['Get recording ingestion info'];
+  const count = states['Set recording count'];
+  const association = parallel['Associate recording'];
+  const position = states['Set recording start time'];
+  for (const call of [source, info, count, association, position]) {
+    expect(call.Parameters.FunctionName).toBe('adapter');
+  }
+  for (const write of [count, association, position]) expect(write.ResultPath).toBeNull();
+  expect(source.Parameters.Payload).toEqual({
+    operation: 'get_stream_ingestion_source', 'stream_id.$': '$.stream_id',
+  });
+  expect(source.ResultSelector).toEqual({ 'prefix.$': '$.Payload.source.prefix' });
+  expect(states['List video objects'].Parameters['Prefix.$']).toBe('$.source.prefix');
+  expect(count.Parameters.Payload).toEqual({
+    operation: 'set_recording_count', 'stream_id.$': '$.stream_id', 'count.$': '$.count',
+  });
+  expect(count.Next).toBe('Ingest all videos');
+  expect(parallel['Ingest Video'].Next).toBe('Associate recording');
+  expect(association.Parameters.Payload).toEqual({
+    operation: 'associate_recording', 'stream_id.$': '$.stream_id', 'recording_id.$': '$.key',
+  });
+  expect(info.Parameters.Payload).toEqual({
+    operation: 'get_recording_ingestion_info', 'recording_id.$': recordingId,
+  });
+  expect(info.ResultPath).toBe('$.recording');
+  expect(info.ResultSelector).toEqual({
+    'audio_key.$': '$.Payload.info.audio_key', 'duration.$': '$.Payload.info.duration',
+  });
+  expect(info.Next).toBe('Set recording start time');
+  expect(position.Parameters.Payload).toEqual({
+    operation: 'set_recording_start_time', 'recording_id.$': recordingId,
+    'start_time.$': '$.iterator.start_time',
+  });
+  expect(position.Next).toBe('Transcribe Audio to Text');
+  const audio = states[position.Next];
+  expect(audio.Parameters.Parameters).toEqual({
+    'input_key.$': '$.recording.audio_key', 'item_key.$': recordingId,
+    language: 'en', 'initial_prompt.$': '$.context.transcription',
+  });
+  expect(audio.Next).toBe('Summarize Transcription');
+  expect(states['Generate Embeddings'].Parameters.Parameters).toEqual({ 'video_key.$': recordingId });
+  expect(states['Increment index'].Parameters['start_time.$'])
+    .toBe('States.MathAdd($.iterator.start_time, $.recording.duration)');
+  const task = states['Summarize Transcription'];
   expect(task.Parameters.Payload).toEqual({
-    'input_key.$': '$.dynamodb.Item.key.S',
+    'input_key.$': recordingId,
     'transcription_context.$': '$.context.transcription',
     'summarization_context.$': '$.context.summarization',
   });

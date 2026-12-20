@@ -12,6 +12,11 @@ The interface supports these operations:
 
 | Operation | Request fields | Successful response fields |
 | --- | --- | --- |
+| `get_stream_ingestion_source` | `stream_id` | `source.prefix` |
+| `set_recording_count` | `stream_id`, `count` | No additional fields |
+| `associate_recording` | `stream_id`, `recording_id` | No additional fields |
+| `get_recording_ingestion_info` | `recording_id` | `info.audio_key`, `info.duration` in seconds |
+| `set_recording_start_time` | `recording_id`, `start_time` | No additional fields |
 | `get_embedding_input` | `recording_id` | `input` containing transcription text, optional structured summary and previously embedded text |
 | `save_embeddings` | `recording_id`, `results` | No additional fields |
 | `get_ingestion_versions` | `recording_id` | `versions` mapping processing steps to version strings |
@@ -20,6 +25,14 @@ The interface supports these operations:
 | `save_transcription` | `recording_id`, `transcription` | No additional fields |
 | `get_transcription` | `recording_id` | `transcription` |
 | `save_summary` | `recording_id`, `summary` | No additional fields |
+
+Step Functions invokes the first five operations directly. It lists S3 objects
+under the returned prefix, saves the count before parallel processing and
+associates each recording after its video job succeeds. The sequential loop
+reads the audio key and duration together and saves the current start time
+in seconds before transcription. The iterator, duration arithmetic and rolling
+context stay in the workflow. The host must fail a lookup when required
+source or recording fields are missing.
 
 The embedding worker compares exact input strings independently against
 `existing.transcription` and `existing.summary`. Missing vectors have no

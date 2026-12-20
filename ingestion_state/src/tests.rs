@@ -112,6 +112,7 @@ async fn mock_responses(
                     database_name: "vectors".into(),
                     database_secret_arn: "secret".into(),
                 },
+                streams_table_name: "streams".into(),
                 metadata_table_name: "recording-metadata".into(),
             },
         },
@@ -595,4 +596,141 @@ async fn embedding_lookup_projects_text_without_segments_and_rejects_missing_tex
         "stream_id, transcription.#text, #summary"
     );
     assert!(!ctx.schema.initialized());
+}
+
+#[tokio::test]
+async fn workflow_reads_only_the_required_fields() {
+    let (ctx, server) =
+        mock_dynamodb("200 OK", json!({"Item":{"prefix":{"S":"archive/s/"}}}))
+            .await;
+    let response = handler(
+        &ctx,
+        event(Request::GetStreamIngestionSource {
+            stream_id: "s".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({"operation":"get_stream_ingestion_source","source":{"prefix":"archive/s/"}})
+    );
+    let body = server.await.unwrap().body;
+    assert_eq!(body["TableName"], "streams");
+    assert_eq!(body["Key"], json!({"id":{"S":"s"}}));
+    assert_eq!(body["ProjectionExpression"], "#prefix");
+
+    let (ctx, server) = mock_dynamodb(
+        "200 OK",
+        json!({"Item":{
+            "audio":{"S":"audio/r"},
+            "metadata":{"M":{"format":{"M":{"duration":{"N":"100.4"}}}}}
+        }}),
+    )
+    .await;
+    let response = handler(
+        &ctx,
+        event(Request::GetRecordingIngestionInfo {
+            recording_id: "r".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({"operation":"get_recording_ingestion_info","info":{"audio_key":"audio/r","duration":100.4}})
+    );
+    let body = server.await.unwrap().body;
+    assert_eq!(body["TableName"], "recording-metadata");
+    assert_eq!(body["Key"], json!({"key":{"S":"r"}}));
+    assert_eq!(
+        body["ProjectionExpression"],
+        "#audio, #metadata.#format.#duration"
+    );
+    assert_eq!(body["ConsistentRead"], true);
+}
+
+#[tokio::test]
+async fn workflow_updates_only_the_requested_field() {
+    for (payload, table, key, field, value) in [
+        (
+            json!({"operation":"set_recording_count","stream_id":"s","count":2}),
+            "streams",
+            json!({"id":{"S":"s"}}),
+            "video_clip_count",
+            json!({"N":"2"}),
+        ),
+        (
+            json!({"operation":"associate_recording","stream_id":"s","recording_id":"r"}),
+            "recording-metadata",
+            json!({"key":{"S":"r"}}),
+            "stream_id",
+            json!({"S":"s"}),
+        ),
+        (
+            json!({"operation":"set_recording_start_time","recording_id":"r","start_time":0}),
+            "recording-metadata",
+            json!({"key":{"S":"r"}}),
+            "start_time",
+            json!({"N":"0"}),
+        ),
+    ] {
+        let (ctx, server) = mock_dynamodb("200 OK", json!({})).await;
+        let response = handler(
+            &ctx,
+            event(serde_json::from_value(payload.clone()).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({"operation":payload["operation"]})
+        );
+        assert_eq!(
+            server.await.unwrap().body,
+            json!({
+                "TableName":table,"Key":key,"UpdateExpression":"SET #field = :value",
+                "ExpressionAttributeNames":{"#field":field},"ExpressionAttributeValues":{":value":value}
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_fails_on_incomplete_inputs_or_failed_write() {
+    for response in [
+        json!({}),
+        json!({"Item":{}}),
+        json!({"Item":{"audio":{"S":"audio/r"}}}),
+    ] {
+        let (ctx, server) = mock_dynamodb("200 OK", response).await;
+        assert!(
+            handler(
+                &ctx,
+                event(Request::GetRecordingIngestionInfo {
+                    recording_id: "r".into()
+                })
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+    }
+    let (ctx, server) = mock_dynamodb(
+        "400 Bad Request",
+        json!({"__type":"ValidationException"}),
+    )
+    .await;
+    assert!(
+        handler(
+            &ctx,
+            event(Request::SetRecordingCount {
+                stream_id: "s".into(),
+                count: 2
+            })
+        )
+        .await
+        .is_err()
+    );
+    server.await.unwrap();
 }

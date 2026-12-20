@@ -16,6 +16,8 @@ mod embeddings;
 pub use embeddings::*;
 mod video;
 pub use video::*;
+mod workflow;
+pub use workflow::*;
 
 /// One transcription segment, with timestamps in seconds in the recording.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -88,6 +90,24 @@ pub struct SummarizationOutput {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    GetStreamIngestionSource {
+        stream_id: String,
+    },
+    SetRecordingCount {
+        stream_id: String,
+        count: u64,
+    },
+    AssociateRecording {
+        stream_id: String,
+        recording_id: String,
+    },
+    GetRecordingIngestionInfo {
+        recording_id: String,
+    },
+    SetRecordingStartTime {
+        recording_id: String,
+        start_time: f64,
+    },
     GetEmbeddingInput {
         recording_id: String,
     },
@@ -125,6 +145,11 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Response {
+    GetStreamIngestionSource { source: StreamIngestionSource },
+    SetRecordingCount {},
+    AssociateRecording {},
+    GetRecordingIngestionInfo { info: RecordingIngestionInfo },
+    SetRecordingStartTime {},
     GetEmbeddingInput { input: Box<EmbeddingInput> },
     SaveEmbeddings {},
     GetIngestionVersions { versions: IngestionVersions },
@@ -138,6 +163,15 @@ pub enum Response {
 impl Response {
     const fn operation(&self) -> &'static str {
         match self {
+            Self::GetStreamIngestionSource { .. } => {
+                "get_stream_ingestion_source"
+            }
+            Self::SetRecordingCount { .. } => "set_recording_count",
+            Self::AssociateRecording { .. } => "associate_recording",
+            Self::GetRecordingIngestionInfo { .. } => {
+                "get_recording_ingestion_info"
+            }
+            Self::SetRecordingStartTime { .. } => "set_recording_start_time",
             Self::GetEmbeddingInput { .. } => "get_embedding_input",
             Self::SaveEmbeddings {} => "save_embeddings",
             Self::GetIngestionVersions { .. } => "get_ingestion_versions",
