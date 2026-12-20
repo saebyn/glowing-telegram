@@ -12,6 +12,8 @@ use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use serde::Deserialize;
 use std::collections::HashMap;
 
+mod video;
+
 #[derive(Debug, Deserialize)]
 struct Config {
     metadata_table_name: String,
@@ -61,6 +63,17 @@ async fn handler(
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
     match event.payload {
+        Request::GetIngestionVersions { recording_id } => {
+            let versions = video::versions(app_context, recording_id).await?;
+            Ok(Response::GetIngestionVersions { versions })
+        }
+        Request::SaveVideoIngestionResults {
+            recording_id,
+            results,
+        } => {
+            video::save(app_context, recording_id, *results).await?;
+            Ok(Response::SaveVideoIngestionResults {})
+        }
         Request::GetTranscriptionMetadata { recording_id } => {
             let item = recording(app_context, recording_id).await?;
             Ok(Response::GetTranscriptionMetadata {

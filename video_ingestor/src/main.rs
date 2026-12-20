@@ -1,28 +1,19 @@
 use aws_config::{
     BehaviorVersion, SdkConfig, meta::region::RegionProviderChain,
 };
-use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_s3::{
     operation::get_object::GetObjectOutput, primitives::ByteStream,
 };
 use figment::{Figment, providers::Env};
-use gt_ffmpeg::{
-    audio_extraction,
-    ffprobe::{self, FFProbeOutput},
-    keyframes_extraction,
-    silence_detection::Segment,
-    transcode::HLSEntry,
+use gt_ffmpeg::{audio_extraction, ffprobe, keyframes_extraction};
+use gt_ingestion_state::{
+    Client, DetectedSilence, HlsSegment, HlsUpload, STEP_AUDIO_UPLOAD,
+    STEP_KEYFRAMES, STEP_METADATA, STEP_PEAKS, STEP_SILENCE,
+    STEP_TRANSCODE_HLS, SourceMetadata, Versioned, VideoIngestionResults,
 };
 use serde::Deserialize;
 use std::{collections::HashMap, env};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const STEP_AUDIO_UPLOAD: &str = "audio_upload";
-const STEP_KEYFRAMES: &str = "keyframes";
-const STEP_METADATA: &str = "metadata";
-const STEP_SILENCE: &str = "silence";
-const STEP_TRANSCODE_HLS: &str = "transcode_hls";
-const STEP_PEAKS: &str = "peaks";
 
 const STEP_VERSION_AUDIO_UPLOAD: &str = "v1.0.0";
 const STEP_VERSION_KEYFRAMES: &str = "v1.0.0";
@@ -30,7 +21,6 @@ const STEP_VERSION_METADATA: &str = "v1.1.0";
 const STEP_VERSION_SILENCE: &str = "v1.0.0";
 const STEP_VERSION_TRANSCODE_HLS: &str = "v1.3.0";
 const STEP_VERSION_PEAKS: &str = "v1.0.0";
-const LEGACY_GLOBAL_INGESTION_VERSION: &str = "v1.1.0";
 
 #[derive(Deserialize, Debug, Clone)]
 struct Config {
@@ -42,7 +32,7 @@ struct Config {
     peaks_prefix: String,
     transcode_prefix: String,
 
-    dynamodb_table: String,
+    ingestion_state_function_arn: String,
 
     // The track number of the audio to extract
     speech_track_number: u32,
@@ -80,12 +70,14 @@ async fn main() {
     tracing::info!("Processing video with key: {}", input_key);
 
     let current_versions = current_step_versions();
-    let stored_versions = get_stored_ingestion_versions(
-        &aws_config,
-        &config.dynamodb_table,
-        &input_key,
-    )
-    .await;
+    let state = Client::new(
+        aws_sdk_lambda::Client::new(&aws_config),
+        config.ingestion_state_function_arn,
+    );
+    let stored_versions = state
+        .get_ingestion_versions(&input_key)
+        .await
+        .expect("failed to retrieve ingestion versions");
     let plan =
         build_ingestion_version_plan(&stored_versions, &current_versions);
 
@@ -259,81 +251,25 @@ async fn main() {
         None => None,
     };
 
-    let mut updated_versions = HashMap::new();
-    if plan.should_run_audio_upload {
-        updated_versions.insert(
-            STEP_AUDIO_UPLOAD.to_string(),
-            STEP_VERSION_AUDIO_UPLOAD.to_string(),
-        );
-    }
-    if plan.should_run_keyframes {
-        updated_versions.insert(
-            STEP_KEYFRAMES.to_string(),
-            STEP_VERSION_KEYFRAMES.to_string(),
-        );
-    }
-    if plan.should_run_metadata {
-        updated_versions.insert(
-            STEP_METADATA.to_string(),
-            STEP_VERSION_METADATA.to_string(),
-        );
-    }
-    if plan.should_run_silence {
-        updated_versions.insert(
-            STEP_SILENCE.to_string(),
-            STEP_VERSION_SILENCE.to_string(),
-        );
-    }
-    if plan.should_run_transcode_hls {
-        updated_versions.insert(
-            STEP_TRANSCODE_HLS.to_string(),
-            STEP_VERSION_TRANSCODE_HLS.to_string(),
-        );
-    }
-    if plan.should_run_peaks {
-        updated_versions
-            .insert(STEP_PEAKS.to_string(), STEP_VERSION_PEAKS.to_string());
-    }
-
-    let results = IngestionResults {
-        input_key,
-        metadata: metadata_result,
-        audio: audio_result,
-        keyframes: keyframes_result,
-        silence: silence_result,
-        transcode: transcode_result,
-        peaks: peaks_result,
-        updated_versions,
+    let results = VideoIngestionResults {
+        metadata: metadata_result.map(versioned(STEP_VERSION_METADATA)),
+        audio: audio_result.map(versioned(STEP_VERSION_AUDIO_UPLOAD)),
+        keyframes: keyframes_result.map(versioned(STEP_VERSION_KEYFRAMES)),
+        silence: silence_result.map(versioned(STEP_VERSION_SILENCE)),
+        transcode: transcode_result.map(versioned(STEP_VERSION_TRANSCODE_HLS)),
+        peaks: peaks_result.map(versioned(STEP_VERSION_PEAKS)),
     };
-
-    // Insert the metadata into the DynamoDB table
-    save_results_to_dynamodb(&aws_config, &config.dynamodb_table, results)
+    state
+        .save_video_ingestion_results(&input_key, results)
         .await
-        .expect("failed to insert metadata into DynamoDB");
+        .expect("failed to persist video ingestion results");
 }
 
-fn format_object(value: &serde_json::Value) -> AttributeValue {
-    match value {
-        serde_json::Value::String(s) => AttributeValue::S(s.clone()),
-        serde_json::Value::Number(n) => AttributeValue::N(n.to_string()),
-        serde_json::Value::Bool(b) => AttributeValue::Bool(*b),
-        serde_json::Value::Object(o) => {
-            let mut formatted_object = HashMap::new();
-            for (k, v) in o {
-                formatted_object.insert(k.clone(), format_object(v));
-            }
-            AttributeValue::M(formatted_object)
-        }
-        serde_json::Value::Array(a) => AttributeValue::L(
-            a.iter().map(format_object).collect::<Vec<AttributeValue>>(),
-        ),
-        serde_json::Value::Null => AttributeValue::Null(true),
+fn versioned<T>(version: &str) -> impl FnOnce(T) -> Versioned<T> + '_ {
+    move |value| Versioned {
+        version: version.to_owned(),
+        value,
     }
-}
-
-fn format_metadata(metadata: &FFProbeOutput) -> AttributeValue {
-    let json_metadata: serde_json::Value = serde_json::json!(metadata);
-    format_object(&json_metadata)
 }
 
 #[tracing::instrument]
@@ -421,207 +357,6 @@ async fn download_s3_object_to_tempfile(
     temp_file_path
 }
 
-#[tracing::instrument]
-async fn save_results_to_dynamodb(
-    aws_config: &SdkConfig,
-    table_name: &str,
-    results: IngestionResults,
-) -> Result<(), aws_sdk_dynamodb::Error> {
-    let dynamodb_client = aws_sdk_dynamodb::Client::new(aws_config);
-
-    let mut update_expressions: Vec<String> = Vec::new();
-    let mut expression_attribute_values: Vec<(String, AttributeValue)> =
-        Vec::new();
-    let mut expression_attribute_names: Vec<(String, String)> = Vec::new();
-
-    if let Some(metadata) = results.metadata {
-        for (name, value) in source_metadata_fields(&metadata) {
-            update_expressions.push(format!("{name} = :{name}"));
-            expression_attribute_values.push((format!(":{name}"), value));
-        }
-    }
-
-    if let Some(audio) = results.audio {
-        update_expressions.push("audio = :audio".to_string());
-        expression_attribute_values
-            .push((":audio".to_string(), AttributeValue::S(audio)));
-    }
-
-    if let Some(keyframes) = results.keyframes {
-        update_expressions.push("keyframes = :keyframes".to_string());
-        expression_attribute_values
-            .push((":keyframes".to_string(), AttributeValue::Ss(keyframes)));
-    }
-
-    if let Some(silence) = results.silence {
-        update_expressions.push("silence = :silence".to_string());
-        expression_attribute_values.push((
-            ":silence".to_string(),
-            AttributeValue::L(
-                silence
-                    .into_iter()
-                    .map(|segment| {
-                        AttributeValue::M(
-                            vec![
-                                (
-                                    "start".to_string(),
-                                    AttributeValue::N(
-                                        segment.start.as_secs().to_string(),
-                                    ),
-                                ),
-                                (
-                                    "end".to_string(),
-                                    AttributeValue::N(
-                                        segment.end.as_secs().to_string(),
-                                    ),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        ));
-    }
-
-    if let Some(transcode) = results.transcode {
-        for (name, value) in transcode_metadata(transcode) {
-            update_expressions.push(format!("{name} = :{name}"));
-            expression_attribute_values.push((format!(":{name}"), value));
-        }
-    }
-
-    if let Some(peaks) = results.peaks {
-        update_expressions.push("peaks = :peaks".to_string());
-        expression_attribute_values
-            .push((":peaks".to_string(), AttributeValue::S(peaks)));
-    }
-
-    if !results.updated_versions.is_empty() {
-        dynamodb_client
-            .update_item()
-            .table_name(table_name)
-            .key("key", AttributeValue::S(results.input_key.clone()))
-            .update_expression(
-                "SET ingestion_versions = if_not_exists(ingestion_versions, :empty_ingestion_versions)",
-            )
-            .expression_attribute_values(
-                ":empty_ingestion_versions",
-                AttributeValue::M(HashMap::new()),
-            )
-            .send()
-            .await?;
-    }
-
-    for (step, version) in results.updated_versions {
-        let name_key = format!("#step_{}", step);
-        let value_key = format!(":version_{}", step);
-        update_expressions
-            .push(format!("ingestion_versions.{} = {}", name_key, value_key));
-        expression_attribute_names.push((name_key, step));
-        expression_attribute_values
-            .push((value_key, AttributeValue::S(version)));
-    }
-
-    if update_expressions.is_empty() {
-        return Ok(());
-    }
-
-    let mut request = dynamodb_client
-        .update_item()
-        .table_name(table_name)
-        .key("key", AttributeValue::S(results.input_key.clone()))
-        .update_expression(format!("SET {}", update_expressions.join(", ")));
-
-    for (k, v) in expression_attribute_values {
-        request = request.expression_attribute_values(k, v);
-    }
-
-    for (k, v) in expression_attribute_names {
-        request = request.expression_attribute_names(k, v);
-    }
-
-    request.send().await?;
-
-    Ok(())
-}
-
-#[derive(Debug)]
-struct IngestionResults {
-    input_key: String,
-    metadata: Option<SourceMetadata>,
-    audio: Option<String>,
-    keyframes: Option<Vec<String>>,
-    silence: Option<Vec<Segment>>,
-    transcode: Option<HlsUpload>,
-    peaks: Option<String>,
-    updated_versions: HashMap<String, String>,
-}
-
-#[derive(Debug)]
-struct SourceMetadata {
-    probe: FFProbeOutput,
-    video_frame_count: u64,
-}
-
-/// Recording frame count belongs to the source metadata, including when
-/// only metadata is refreshed and no new HLS output is generated.
-fn source_metadata_fields(
-    metadata: &SourceMetadata,
-) -> [(&'static str, AttributeValue); 2] {
-    [
-        ("metadata", format_metadata(&metadata.probe)),
-        (
-            "video_frame_count",
-            AttributeValue::N(metadata.video_frame_count.to_string()),
-        ),
-    ]
-}
-
-#[derive(Debug)]
-struct HlsUpload {
-    playlist_key: String,
-    segments: Vec<HLSEntry>,
-}
-
-/// Publish the completed preview's playlist and segments together.
-/// Existing stream/project playlists still consume the segment array.
-fn transcode_metadata(
-    transcode: HlsUpload,
-) -> [(&'static str, AttributeValue); 2] {
-    [
-        ("hls_playlist", AttributeValue::S(transcode.playlist_key)),
-        (
-            "transcode",
-            AttributeValue::L(
-                transcode
-                    .segments
-                    .into_iter()
-                    .map(|entry| {
-                        AttributeValue::M(
-                            [
-                                (
-                                    "path".to_string(),
-                                    AttributeValue::S(entry.path),
-                                ),
-                                (
-                                    "duration".to_string(),
-                                    AttributeValue::N(
-                                        entry.duration.to_string(),
-                                    ),
-                                ),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        ),
-    ]
-}
-
 #[derive(Debug, Clone)]
 struct IngestionVersionPlan {
     should_run_audio_upload: bool,
@@ -652,63 +387,6 @@ fn current_step_versions() -> HashMap<String, String> {
     ]
     .into_iter()
     .collect()
-}
-
-async fn get_stored_ingestion_versions(
-    aws_config: &SdkConfig,
-    table_name: &str,
-    input_key: &str,
-) -> HashMap<String, String> {
-    let dynamodb_client = aws_sdk_dynamodb::Client::new(aws_config);
-    let item = dynamodb_client
-        .get_item()
-        .table_name(table_name)
-        .key("key", AttributeValue::S(input_key.to_string()))
-        .projection_expression("ingestion_versions, ingestion_version")
-        .send()
-        .await
-        .expect("failed to get item from dynamodb");
-
-    let mut versions = HashMap::new();
-    if let Some(item_map) = item.item {
-        if let Some(AttributeValue::M(map)) =
-            item_map.get("ingestion_versions")
-        {
-            for (step, value) in map {
-                if let AttributeValue::S(v) = value {
-                    versions.insert(step.clone(), v.clone());
-                }
-            }
-
-            if !versions.is_empty() {
-                return versions;
-            }
-        }
-
-        if let Some(AttributeValue::S(legacy_version)) =
-            item_map.get("ingestion_version")
-        {
-            if legacy_version == LEGACY_GLOBAL_INGESTION_VERSION {
-                versions.insert(
-                    STEP_AUDIO_UPLOAD.to_string(),
-                    "v1.0.0".to_string(),
-                );
-                versions
-                    .insert(STEP_KEYFRAMES.to_string(), "v1.0.0".to_string());
-                versions
-                    .insert(STEP_METADATA.to_string(), "v1.0.0".to_string());
-                versions
-                    .insert(STEP_SILENCE.to_string(), "v1.0.0".to_string());
-                versions.insert(
-                    STEP_TRANSCODE_HLS.to_string(),
-                    "v1.0.0".to_string(),
-                );
-                versions.insert(STEP_PEAKS.to_string(), "v1.0.0".to_string());
-            }
-        }
-    }
-
-    versions
 }
 
 fn build_ingestion_version_plan(
@@ -768,14 +446,18 @@ fn do_metadata_task(
         let probe = ffprobe::probe_with_frame_count(&temp_file_path)
             .await
             .expect("failed to get counted source metadata");
-        let video_frame_count = probe
-            .video_frame_count()
-            .expect("missing validated source video frame count");
-        SourceMetadata {
-            probe,
-            video_frame_count,
-        }
+        source_metadata(&probe)
     })
+}
+
+fn source_metadata(probe: &ffprobe::FFProbeOutput) -> SourceMetadata {
+    let video_frame_count = probe
+        .video_frame_count()
+        .expect("missing validated source video frame count");
+    SourceMetadata {
+        probe: serde_json::json!(probe),
+        video_frame_count,
+    }
 }
 
 fn do_keyframes_extraction_task(
@@ -838,7 +520,7 @@ fn do_silence_detection_task(
     track_number: u32,
     noise: f64,
     duration: f64,
-) -> tokio::task::JoinHandle<Vec<Segment>> {
+) -> tokio::task::JoinHandle<Vec<DetectedSilence>> {
     tokio::spawn(async move {
         // Detect silence in the audio file
         let segments = gt_ffmpeg::silence_detection::extract(
@@ -859,6 +541,12 @@ fn do_silence_detection_task(
         }
 
         segments
+            .into_iter()
+            .map(|s| DetectedSilence {
+                start: s.start,
+                end: s.end,
+            })
+            .collect()
     })
 }
 
@@ -931,7 +619,7 @@ fn do_transcode_task(
                 .await
                 .expect("failed to upload transcode");
 
-            transcode_keys.push(HLSEntry {
+            transcode_keys.push(HlsSegment {
                 path: transcode_key,
                 duration: transcode_file.duration,
             });
@@ -1006,16 +694,11 @@ fn do_audio_peaks_task(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HLSEntry, HashMap, HlsUpload, STEP_METADATA, STEP_TRANSCODE_HLS,
-        STEP_VERSION_TRANSCODE_HLS, SourceMetadata,
-        build_ingestion_version_plan, current_step_versions,
-        source_metadata_fields, transcode_metadata,
-    };
+    use super::*;
 
     #[test]
     fn source_metadata_publishes_exact_count_without_hls() {
-        let probe: super::FFProbeOutput =
+        let probe: ffprobe::FFProbeOutput =
             serde_json::from_value(serde_json::json!({
                 "streams": [{
                     "index": 0,
@@ -1034,67 +717,27 @@ mod tests {
                 },
             }))
             .unwrap();
-        let video_frame_count = probe.video_frame_count().unwrap();
-        let fields: HashMap<_, _> = source_metadata_fields(&SourceMetadata {
-            probe,
-            video_frame_count,
-        })
-        .into_iter()
-        .collect();
-
-        assert_eq!(fields.len(), 2);
+        let result = versioned(STEP_VERSION_METADATA)(source_metadata(&probe));
+        assert_eq!(result.version, current_step_versions()[STEP_METADATA]);
+        assert_eq!(result.value.video_frame_count, 9_007_199_254_740_991);
         assert_eq!(
-            fields["video_frame_count"].as_n().unwrap(),
-            "9007199254740991",
+            result.value.probe["streams"][0]["nb_read_frames"],
+            9_007_199_254_740_991_u64
         );
-        let source = fields["metadata"].as_m().unwrap();
-        let video = source["streams"].as_l().unwrap()[0].as_m().unwrap();
-        assert_eq!(
-            video["nb_read_frames"].as_n().unwrap(),
-            "9007199254740991",
-        );
-        assert!(!fields.contains_key("hls_playlist"));
     }
 
     #[test]
-    fn recording_hls_metadata_preserves_legacy_segments_without_owning_count()
-    {
-        let prefix = format!(
-            "transcode/streams/session/recording.mkv/{STEP_VERSION_TRANSCODE_HLS}"
-        );
-        let fields: HashMap<_, _> = transcode_metadata(HlsUpload {
-            playlist_key: format!("{prefix}/index.m3u8"),
-            segments: vec![
-                HLSEntry {
-                    path: format!("{prefix}/000.ts"),
-                    duration: 4.0,
-                },
-                HLSEntry {
-                    path: format!("{prefix}/001.ts"),
-                    duration: 0.25,
-                },
-            ],
-        })
-        .into_iter()
-        .collect();
-
-        assert_eq!(fields.len(), 2);
-        assert!(!fields.contains_key("video_frame_count"));
-        assert_eq!(
-            fields["hls_playlist"].as_s().unwrap(),
-            &format!("{prefix}/index.m3u8"),
-        );
-        let segments = fields["transcode"].as_l().unwrap();
-        assert_eq!(segments.len(), 2);
-        for (index, duration) in ["4", "0.25"].iter().enumerate() {
-            let entry = segments[index].as_m().unwrap();
-            assert_eq!(entry.len(), 2);
-            assert_eq!(
-                entry["path"].as_s().unwrap(),
-                &format!("{prefix}/{index:03}.ts"),
-            );
-            assert_eq!(entry["duration"].as_n().unwrap().as_str(), *duration);
-        }
+    fn missing_peaks_only_refreshes_peaks() {
+        let current = current_step_versions();
+        let mut stored = current.clone();
+        stored.remove(STEP_PEAKS);
+        let plan = build_ingestion_version_plan(&stored, &current);
+        assert!(plan.should_run_peaks);
+        assert!(!plan.should_run_audio_upload);
+        assert!(!plan.should_run_metadata);
+        assert!(!plan.should_run_keyframes);
+        assert!(!plan.should_run_silence);
+        assert!(!plan.should_run_transcode_hls);
     }
 
     #[test]

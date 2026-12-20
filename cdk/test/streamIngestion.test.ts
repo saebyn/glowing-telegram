@@ -8,6 +8,7 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { createIngestionState } from '../lib/appStack';
 import AudioTranscriberJobConstruct from '../lib/batch/audioTranscriberJob';
+import VideoIngestorConstruct from '../lib/batch/videoIngestorJob';
 import RepoStack from '../lib/repoStack';
 import StreamIngestionConstruct from '../lib/streamIngestion';
 import TaskMonitoringConstruct from '../lib/taskMonitoring';
@@ -30,8 +31,18 @@ function synthesizeIngestion(): Template {
 
   const metadata = table('Metadata', 'video-metadata');
   const state = createIngestionState(stack, metadata, 'test-tag');
+  const videoArchive = s3.Bucket.fromBucketName(stack, 'Archive', 'video-archive');
+  const outputBucket = s3.Bucket.fromBucketName(stack, 'Output', 'media-output');
+  const cpuBatchJobQueue = queue('cpu');
+  const video = new VideoIngestorConstruct(stack, 'Video', {
+    videoArchiveBucket: videoArchive,
+    outputBucket,
+    jobQueue: cpuBatchJobQueue,
+    ingestionState: state,
+    tagOrDigest: 'test-tag',
+  });
   const audio = new AudioTranscriberJobConstruct(stack, 'Audio', {
-    outputBucket: s3.Bucket.fromBucketName(stack, 'Output', 'audio-output'),
+    outputBucket,
     ingestionState: state,
     tagOrDigest: 'test-tag',
   });
@@ -42,13 +53,13 @@ function synthesizeIngestion(): Template {
       tasksTable: table('Tasks', 'ingestion-tasks'),
     }),
     audioTranscriberJob: audio.jobDefinition,
-    videoIngesterJob: job('video'),
+    videoIngesterJob: video.jobDefinition,
     embeddingServiceJob: job('embedding'),
-    cpuBatchJobQueue: queue('cpu'),
+    cpuBatchJobQueue,
     gpuBatchJobQueue: queue('gpu'),
     videoMetadataTable: metadata,
     streamsTable: table('Streams', 'streams'),
-    videoArchive: s3.Bucket.fromBucketName(stack, 'Archive', 'video-archive'),
+    videoArchive,
     openaiSecret: secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
       service: 'secretsmanager', resource: 'secret', resourceName: 'openai-AbCdEf',
     })),
@@ -175,11 +186,12 @@ test('provisions the ingestion state image repository through the existing RepoS
   });
 });
 
-test('audio job invokes the same state function and retains only direct media reads', () => {
+test.each(['audio-transcription', 'video-ingestor'])('%s invokes the shared state function and retains direct media access', image => {
   const template = synthesizeIngestion();
   const { state } = ingestionFunctions(template);
-  const job = Object.values(template.findResources('AWS::Batch::JobDefinition'))[0];
-  const container = job.Properties.ContainerProperties;
+  const container = Object.values(template.findResources('AWS::Batch::JobDefinition'))
+    .map(job => job.Properties.ContainerProperties)
+    .find(props => JSON.stringify(props.Image).includes(`/glowing-telegram/${image}:test-tag`));
   const arn = { 'Fn::GetAtt': [state, 'Arn'] };
   expect(container.Environment).toContainEqual({ Name: 'INGESTION_STATE_FUNCTION_ARN', Value: arn });
   expect(container.Environment).not.toContainEqual(expect.objectContaining({ Name: 'DYNAMODB_TABLE' }));
@@ -187,6 +199,16 @@ test('audio job invokes the same state function and retains only direct media re
   const invoke = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
   expect(invoke).toHaveLength(1);
   expect([invoke[0].Resource].flat()).toContainEqual(arn);
+  for (const resource of [invoke[0].Resource].flat()) {
+    expect(JSON.stringify(resource)).toContain(state);
+  }
   expect(JSON.stringify(grants)).toContain('s3:GetObject');
+  if (image === 'video-ingestor') {
+    expect(JSON.stringify(grants)).toContain('s3:PutObject');
+    expect(JSON.stringify(grants)).toContain('video-archive');
+    expect(JSON.stringify(grants)).toContain('media-output');
+  } else {
+    expect(JSON.stringify(grants)).not.toContain('s3:PutObject');
+  }
   expect(JSON.stringify(grants)).not.toContain('dynamodb:');
 });

@@ -12,6 +12,9 @@ use aws_sdk_lambda::{
 };
 use serde::{Deserialize, Serialize};
 
+mod video;
+pub use video::*;
+
 /// One transcription segment, with timestamps in seconds in the recording.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TranscriptionSegment {
@@ -83,6 +86,13 @@ pub struct SummarizationOutput {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Request {
+    GetIngestionVersions {
+        recording_id: String,
+    },
+    SaveVideoIngestionResults {
+        recording_id: String,
+        results: Box<VideoIngestionResults>,
+    },
     GetTranscriptionMetadata {
         recording_id: String,
     },
@@ -106,6 +116,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Response {
+    GetIngestionVersions { versions: IngestionVersions },
+    SaveVideoIngestionResults {},
     GetTranscriptionMetadata { metadata: TranscriptionMetadata },
     SaveTranscription {},
     GetTranscription { transcription: Transcription },
@@ -115,6 +127,10 @@ pub enum Response {
 impl Response {
     const fn operation(&self) -> &'static str {
         match self {
+            Self::GetIngestionVersions { .. } => "get_ingestion_versions",
+            Self::SaveVideoIngestionResults {} => {
+                "save_video_ingestion_results"
+            }
             Self::GetTranscriptionMetadata { .. } => {
                 "get_transcription_metadata"
             }

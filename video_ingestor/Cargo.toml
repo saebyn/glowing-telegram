@@ -13,7 +13,8 @@ categories = ["web-programming"]
 [dependencies]
 gt_ffmpeg = { path = "../gt_ffmpeg" }
 aws-sdk-s3 = { workspace = true }
-aws-sdk-dynamodb = { workspace = true }
+gt_ingestion_state = { path = "../gt_ingestion_state" }
+aws-sdk-lambda = { workspace = true }
 aws-config = { workspace = true }
 tokio = { workspace = true }
 figment = { workspace = true }

@@ -16,16 +16,27 @@ struct CapturedRequest {
     body: Value,
 }
 
-/// Exercise the real AWS serializer against a local fake DynamoDB endpoint.
-/// No AWS configuration, credentials, or running DynamoDB service is needed.
+/// Exercise the real AWS serializer against a local fake `DynamoDB` endpoint.
+/// No AWS configuration, credentials, or running `DynamoDB` service is needed.
 async fn mock_dynamodb(
     status: &'static str,
     response: Value,
 ) -> (AppContext, JoinHandle<CapturedRequest>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let response = response.to_string();
-    let server = tokio::spawn(async move {
+    let (ctx, server) = mock_responses(vec![(status, response)]).await;
+    (
+        ctx,
+        tokio::spawn(async move { server.await.unwrap().pop().unwrap() }),
+    )
+}
+
+async fn mock_responses(
+    responses: Vec<(&'static str, Value)>,
+) -> (AppContext, JoinHandle<Vec<CapturedRequest>>) {
+    async fn serve(
+        listener: &TcpListener,
+        status: &str,
+        response: String,
+    ) -> CapturedRequest {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut buffer = [0_u8; 4096];
@@ -69,6 +80,16 @@ async fn mock_dynamodb(
             .await
             .unwrap();
         CapturedRequest { headers, body }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (status, response) in responses {
+            requests
+                .push(serve(&listener, status, response.to_string()).await);
+        }
+        requests
     });
     let config = aws_sdk_dynamodb::config::Builder::new()
         .behavior_version(BehaviorVersion::latest())
@@ -403,5 +424,142 @@ fn rejects_unknown_operations_and_incomplete_summaries() {
             "summary": {"summary_context": "Missing all the other fields"}
         }))
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn reads_only_versions_and_falls_back_to_legacy_for_empty_maps() {
+    for (item, expected) in [
+        (json!({}), json!({})),
+        (
+            json!({"Item":{"ingestion_version":{"S":"v1.1.0"},"ingestion_versions":{"M":{}}}}),
+            json!({"audio_upload":"v1.0.0","keyframes":"v1.0.0","metadata":"v1.0.0","silence":"v1.0.0","transcode_hls":"v1.0.0","peaks":"v1.0.0"}),
+        ),
+        (
+            json!({"Item":{"ingestion_version":{"S":"v1.1.0"},"ingestion_versions":{"M":{"peaks":{"S":"v2"},"invalid":{"N":"1"}}}}}),
+            json!({"peaks":"v2"}),
+        ),
+    ] {
+        let (ctx, server) = mock_dynamodb("200 OK", item).await;
+        let response = handler(
+            &ctx,
+            event(Request::GetIngestionVersions {
+                recording_id: RECORDING_ID.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["versions"],
+            expected
+        );
+        let body = server.await.unwrap().body;
+        assert_eq!(
+            body["ProjectionExpression"],
+            "ingestion_versions, ingestion_version"
+        );
+        assert_eq!(body["Key"]["key"]["S"], RECORDING_ID);
+    }
+}
+
+fn video_request(results: &Value) -> LambdaEvent<Request> {
+    event(serde_json::from_value(json!({
+        "operation":"save_video_ingestion_results","recording_id": RECORDING_ID,"results": results
+    })).unwrap())
+}
+
+#[tokio::test]
+async fn peaks_only_preserves_unselected_results_and_versions() {
+    let (ctx, server) = mock_responses(vec![("200 OK", json!({})); 2]).await;
+    let result = handler(
+        &ctx,
+        video_request(&json!({"peaks":{"version":"v2","value":"peaks/out"}})),
+    )
+    .await;
+    assert_eq!(result, Ok(Response::SaveVideoIngestionResults {}));
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[0].body["UpdateExpression"],
+        "SET ingestion_versions = if_not_exists(ingestion_versions, :empty_ingestion_versions)"
+    );
+    assert_eq!(
+        requests[1].body,
+        json!({
+            "TableName":"recording-metadata","Key":{"key":{"S":RECORDING_ID}},
+            "UpdateExpression":"SET peaks = :peaks, ingestion_versions.#step_peaks = :version_peaks",
+            "ExpressionAttributeNames":{"#step_peaks":"peaks"},
+            "ExpressionAttributeValues":{":peaks":{"S":"peaks/out"},":version_peaks":{"S":"v2"}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn video_save_preserves_recording_field_types_and_step_names() {
+    let (ctx, server) = mock_responses(vec![("200 OK", json!({})); 2]).await;
+    let req = video_request(&json!({
+        "metadata":{"version":"m","value":{"probe":{"streams":[{"nb_read_frames":9_007_199_254_740_991_u64}],"format":{"duration":7.5}},"video_frame_count":9_007_199_254_740_991_u64}},
+        "transcode":{"version":"t","value":{"playlist_key":"index.m3u8","segments":[{"path":"000.ts","duration":4.0},{"path":"001.ts","duration":0.25}]}},
+        "audio":{"version":"a","value":"audio/out"},
+        "keyframes":{"version":"k","value":["frame.jpg"]},
+        "silence":{"version":"s","value":[{"start":{"secs":1,"nanos":900_000_000},"end":{"secs":5,"nanos":0}}]}
+    }));
+    handler(&ctx, req).await.unwrap();
+    let body = &server.await.unwrap()[1].body;
+    let values = &body["ExpressionAttributeValues"];
+    assert_eq!(values[":video_frame_count"]["N"], "9007199254740991");
+    assert_eq!(
+        values[":metadata"]["M"]["streams"]["L"][0]["M"]["nb_read_frames"]["N"],
+        "9007199254740991"
+    );
+    assert_eq!(
+        values[":metadata"]["M"]["format"]["M"]["duration"]["N"],
+        "7.5"
+    );
+    assert_eq!(values[":audio"], json!({"S":"audio/out"}));
+    assert_eq!(values[":keyframes"], json!({"SS":["frame.jpg"]}));
+    assert_eq!(
+        values[":silence"],
+        json!({"L":[{"M":{"start":{"N":"1"},"end":{"N":"5"}}}]})
+    );
+    assert_eq!(values[":hls_playlist"], json!({"S":"index.m3u8"}));
+    assert_eq!(
+        values[":transcode"],
+        json!({"L":[
+            {"M":{"path":{"S":"000.ts"},"duration":{"N":"4"}}},
+            {"M":{"path":{"S":"001.ts"},"duration":{"N":"0.25"}}}
+        ]})
+    );
+    for (step, version) in [
+        ("metadata", "m"),
+        ("transcode_hls", "t"),
+        ("audio_upload", "a"),
+        ("keyframes", "k"),
+        ("silence", "s"),
+    ] {
+        assert_eq!(
+            body["ExpressionAttributeNames"][format!("#step_{step}")],
+            step
+        );
+        assert_eq!(values[format!(":version_{step}")]["S"], version);
+    }
+}
+
+#[tokio::test]
+async fn failed_final_write_does_not_acknowledge_empty_silence_result() {
+    let (ctx, server) = mock_responses(vec![
+        ("200 OK", json!({})),
+        ("400 Bad Request", json!({"__type":"ValidationException"})),
+    ])
+    .await;
+    let result = handler(
+        &ctx,
+        video_request(&json!({"silence":{"version":"s","value":[]}})),
+    )
+    .await;
+    assert!(result.is_err());
+    let body = &server.await.unwrap()[1].body;
+    assert_eq!(
+        body["ExpressionAttributeValues"][":silence"],
+        json!({"L":[]})
     );
 }
