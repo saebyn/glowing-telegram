@@ -489,3 +489,60 @@ fn rejects_unpaired_video_outputs_and_versions() {
         })).is_err());
     }
 }
+
+#[tokio::test]
+async fn workflow_client_matches_the_step_functions_protocol() {
+    let (client,server)=mock_lambda(200,"",r#"{"operation":"get_stream_ingestion_source","source":{"prefix":"archive/"}}"#).await;
+    assert_eq!(
+        client
+            .get_stream_ingestion_source("s")
+            .await
+            .unwrap()
+            .prefix,
+        "archive/"
+    );
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"get_stream_ingestion_source","stream_id":"s"})
+    );
+
+    let (client,server)=mock_lambda(200,"",r#"{"operation":"get_recording_ingestion_info","info":{"audio_key":"audio/r","duration":7.25}}"#).await;
+    assert_eq!(
+        client.get_recording_ingestion_info("r").await.unwrap(),
+        RecordingIngestionInfo {
+            audio_key: "audio/r".into(),
+            duration: 7.25
+        }
+    );
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"get_recording_ingestion_info","recording_id":"r"})
+    );
+
+    let (client, server) =
+        mock_lambda(200, "", r#"{"operation":"set_recording_count"}"#).await;
+    client.set_recording_count("s", 2).await.unwrap();
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"set_recording_count","stream_id":"s","count":2})
+    );
+
+    let (client, server) =
+        mock_lambda(200, "", r#"{"operation":"associate_recording"}"#).await;
+    client.associate_recording("s", "r").await.unwrap();
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"associate_recording","stream_id":"s","recording_id":"r"})
+    );
+
+    let (client, server) =
+        mock_lambda(200, "", r#"{"operation":"set_recording_count"}"#).await;
+    assert!(matches!(
+        client.set_recording_start_time("r", 7.25).await,
+        Err(Error::UnexpectedResponse { .. })
+    ));
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"set_recording_start_time","recording_id":"r","start_time":7.25})
+    );
+}

@@ -5,7 +5,6 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as event_targets from 'aws-cdk-lib/aws-events-targets';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import type * as batch from 'aws-cdk-lib/aws-batch';
-import type * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
@@ -26,9 +25,6 @@ interface StreamIngestionConstructProps {
 
   cpuBatchJobQueue: batch.IJobQueue;
   gpuBatchJobQueue: batch.IJobQueue;
-
-  videoMetadataTable: dynamodb.ITable;
-  streamsTable: dynamodb.ITable;
 
   videoArchive: s3.IBucket;
 
@@ -120,9 +116,6 @@ The summary you generate must be not only informational for content review but a
         },
       },
     );
-
-    props.videoMetadataTable.grantReadWriteData(this.stepFunction);
-    props.streamsTable.grantReadWriteData(this.stepFunction);
 
     this.stepFunction.addToRolePolicy(
       new iam.PolicyStatement({
@@ -268,48 +261,27 @@ def handler(event, context):
       },
     );
 
-    const getStreamFromDynamoDB = new tasks.DynamoGetItem(
-      this,
-      'Get stream from DynamoDB',
-      {
-        comment: 'Get the stream from DynamoDB',
-        table: props.streamsTable,
-        key: {
-          id: tasks.DynamoAttributeValue.fromString(
-            stepfunctions.JsonPath.stringAt('$.stream_id'),
-          ),
-        },
-        projectionExpression: [
-          new tasks.DynamoProjectionExpression().withAttribute('prefix'),
-        ],
-        resultPath: '$.streamRecord',
-      },
-    );
+    const stateTask = (
+      name: string,
+      operation: string,
+      fields: Record<string, string>,
+      resultPath = stepfunctions.JsonPath.DISCARD,
+      resultSelector?: Record<string, string>,
+    ) => new tasks.LambdaInvoke(this, name, {
+      lambdaFunction: props.ingestionState,
+      payload: stepfunctions.TaskInput.fromObject({ operation, ...fields }),
+      resultPath,
+      resultSelector,
+    });
 
-    const updateStreamRecord = new tasks.DynamoUpdateItem(
-      this,
-      'Update stream record',
-      {
-        comment: 'Update the video clip count in the stream record',
-        table: props.streamsTable,
-        key: {
-          id: tasks.DynamoAttributeValue.fromString(
-            stepfunctions.JsonPath.stringAt('$.stream_id'),
-          ),
-        },
-        updateExpression: 'SET #s = :s',
-        expressionAttributeNames: { '#s': 'video_clip_count' },
-        expressionAttributeValues: {
-          ':s': tasks.DynamoAttributeValue.numberFromString(
-            stepfunctions.JsonPath.format(
-              '{}',
-              stepfunctions.JsonPath.stringAt('$.count'),
-            ),
-          ),
-        },
-        resultPath: stepfunctions.JsonPath.DISCARD,
-      },
-    );
+    const getSource = stateTask('Get stream ingestion source', 'get_stream_ingestion_source', {
+      'stream_id.$': '$.stream_id',
+    }, '$.source', { 'prefix.$': '$.Payload.source.prefix' });
+
+    const setCount = stateTask('Set recording count', 'set_recording_count', {
+      'stream_id.$': '$.stream_id',
+      'count.$': '$.count',
+    });
 
     const listVideoObjects = new tasks.CallAwsService(
       this,
@@ -320,9 +292,7 @@ def handler(event, context):
         action: 'listObjectsV2',
         parameters: {
           Bucket: props.videoArchive.bucketName,
-          Prefix: stepfunctions.JsonPath.stringAt(
-            '$.streamRecord.Item.prefix.S',
-          ),
+          Prefix: stepfunctions.JsonPath.stringAt('$.source.prefix'),
         },
         iamAction: 's3:ListBucket',
         iamResources: [props.videoArchive.bucketArn],
@@ -342,49 +312,22 @@ def handler(event, context):
       resultPath: '$',
     });
 
-    const getItemFromDynamoDB = new tasks.DynamoGetItem(
-      this,
-      'GetItem from DynamoDB',
+    const recordingId = 'States.ArrayGetItem($.videoKeys, $.iterator.index)';
+    const getRecordingInfo = stateTask(
+      'Get recording ingestion info',
+      'get_recording_ingestion_info',
+      { 'recording_id.$': recordingId },
+      '$.recording',
       {
-        table: props.videoMetadataTable,
-        key: {
-          key: tasks.DynamoAttributeValue.fromString(
-            stepfunctions.JsonPath.stringAt(
-              'States.ArrayGetItem($.videoKeys, $.iterator.index)',
-            ),
-          ),
-        },
-        projectionExpression: [
-          new tasks.DynamoProjectionExpression().withAttribute('#k'),
-          new tasks.DynamoProjectionExpression().withAttribute('audio'),
-        ],
-        expressionAttributeNames: { '#k': 'key' },
-        resultPath: '$.dynamodb',
+        'audio_key.$': '$.Payload.info.audio_key',
+        'duration.$': '$.Payload.info.duration',
       },
     );
 
-    const saveStartTimeToDynamoDB = new tasks.DynamoUpdateItem(
-      this,
-      'Save start time to DynamoDB',
-      {
-        table: props.videoMetadataTable,
-        key: {
-          key: tasks.DynamoAttributeValue.fromString(
-            stepfunctions.JsonPath.stringAt('$.dynamodb.Item.key.S'),
-          ),
-        },
-        updateExpression: 'SET start_time = :startTime',
-        expressionAttributeValues: {
-          ':startTime': tasks.DynamoAttributeValue.numberFromString(
-            stepfunctions.JsonPath.format(
-              '{}',
-              stepfunctions.JsonPath.stringAt('$.iterator.start_time'),
-            ),
-          ),
-        },
-        resultPath: stepfunctions.JsonPath.DISCARD,
-      },
-    );
+    const setStartTime = stateTask('Set recording start time', 'set_recording_start_time', {
+      'recording_id.$': recordingId,
+      'start_time.$': '$.iterator.start_time',
+    });
 
     const invalidatePlaylistCache = new tasks.CallAwsService(
       this,
@@ -430,7 +373,7 @@ def handler(event, context):
           '$.iterator.index',
           '$.count',
         ),
-        getItemFromDynamoDB,
+        getRecordingInfo,
       )
       .otherwise(new stepfunctions.Succeed(this, 'Success'));
 
@@ -441,7 +384,7 @@ def handler(event, context):
         comment: 'Invoke the summarizeTranscription Lambda',
         lambdaFunction: props.summarizeTranscription,
         payload: stepfunctions.TaskInput.fromObject({
-          input_key: stepfunctions.JsonPath.stringAt('$.dynamodb.Item.key.S'),
+          'input_key.$': recordingId,
           transcription_context: stepfunctions.JsonPath.stringAt(
             '$.context.transcription',
           ),
@@ -462,7 +405,7 @@ def handler(event, context):
       parameters: {
         'index.$': 'States.MathAdd(1, $.iterator.index)',
         'start_time.$':
-          'States.MathAdd($.iterator.start_time, States.StringToJson($.dynamodb.Item.metadata.M.format.M.duration.N))',
+          'States.MathAdd($.iterator.start_time, $.recording.duration)',
       },
       resultPath: '$.iterator',
     });
@@ -644,65 +587,37 @@ def handler(event, context):
           }),
         )
         .next(
-          new tasks.DynamoUpdateItem(this, 'Update video metadata', {
-            table: props.videoMetadataTable,
-            key: {
-              key: tasks.DynamoAttributeValue.fromString(
-                stepfunctions.JsonPath.stringAt('$.key'),
-              ),
-            },
-            updateExpression: 'SET stream_id = :streamId',
-            expressionAttributeValues: {
-              ':streamId': tasks.DynamoAttributeValue.fromString(
-                stepfunctions.JsonPath.stringAt('$.stream_id'),
-              ),
-            },
-            resultPath: stepfunctions.JsonPath.DISCARD,
+          stateTask('Associate recording', 'associate_recording', {
+            'recording_id.$': '$.key',
+            'stream_id.$': '$.stream_id',
           }),
         ),
     );
 
     const chain = setUpState
       .next(sendStartEvent)
-      .next(getStreamFromDynamoDB)
+      .next(getSource)
       .next(listVideoObjects)
       .next(parseVideoKeys)
-      .next(updateStreamRecord)
+      .next(setCount)
       .next(ingestAllVideos)
       .next(invalidatePlaylistCache)
       .next(loopOverVideos.afterwards());
 
-    getItemFromDynamoDB
-      .next(saveStartTimeToDynamoDB)
+    getRecordingInfo
+      .next(setStartTime)
       .next(
         new tasks.BatchSubmitJob(this, 'Transcribe Audio to Text', {
           jobName: 'transcribe-audio',
           jobDefinitionArn: props.audioTranscriberJob.jobDefinitionArn,
           jobQueueArn: props.gpuBatchJobQueue.jobQueueArn,
           payload: stepfunctions.TaskInput.fromObject({
-            'input_key.$': '$.dynamodb.Item.audio.S',
-            'item_key.$': '$.dynamodb.Item.key.S',
+            'input_key.$': '$.recording.audio_key',
+            'item_key.$': recordingId,
             language: 'en',
             'initial_prompt.$': '$.context.transcription',
           }),
           resultPath: stepfunctions.JsonPath.DISCARD,
-        }),
-      )
-      .next(
-        new tasks.DynamoGetItem(this, 'GetItem from DynamoDB with metadata', {
-          table: props.videoMetadataTable,
-          key: {
-            key: tasks.DynamoAttributeValue.fromString(
-              stepfunctions.JsonPath.stringAt('$.dynamodb.Item.key.S'),
-            ),
-          },
-          projectionExpression: [
-            new tasks.DynamoProjectionExpression().withAttribute('#k'),
-            // extract the metadata for the duration so we can increment the start_time
-            new tasks.DynamoProjectionExpression().withAttribute('metadata'),
-          ],
-          expressionAttributeNames: { '#k': 'key' },
-          resultPath: '$.dynamodb',
         }),
       )
       .next(summarizeTranscriptionTask)
@@ -713,7 +628,7 @@ def handler(event, context):
           jobDefinitionArn: props.embeddingServiceJob.jobDefinitionArn,
           jobQueueArn: props.cpuBatchJobQueue.jobQueueArn,
           payload: stepfunctions.TaskInput.fromObject({
-            'video_key.$': '$.dynamodb.Item.key.S',
+            'video_key.$': recordingId,
           }),
           resultPath: stepfunctions.JsonPath.DISCARD,
         }),
