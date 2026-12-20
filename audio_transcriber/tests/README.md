@@ -6,11 +6,18 @@ This directory contains container-level integration tests for the `audio_transcr
 
 The integration tests use:
 - **Testcontainers**: To manage Docker containers during testing
-- **LocalStack**: To mock AWS services (S3, DynamoDB) locally
+- **LocalStack**: To serve S3 locally
 - **Docker Buildx**: To build the actual production container
-- **Realistic test data**: WAV audio files and DynamoDB structures that match production
+- **Realistic test data**: WAV audio files and typed Lambda requests captured by a local HTTP server
 
 ## Test Structure
+
+### `worker.rs`
+
+Run `cargo test -p audio_transcriber --test worker` on Unix without Docker.
+This exercises the Batch executable with local S3 and Lambda endpoints and a
+Whisper stand-in. It verifies timing fallback, clip timestamps, and job failure
+when the state Lambda rejects a write.
 
 ### `integration_test.rs`
 
@@ -61,7 +68,7 @@ For more control or debugging, you can run the tests manually:
 ```bash
 # Run all integration tests
 cd audio_transcriber
-cargo test --test integration_test
+cargo test --test integration_test -- --ignored
 ```
 
 #### Environment Variables
@@ -76,39 +83,13 @@ export TEST_RUN_TIMEOUT=600          # Container run timeout (10 min)
 
 # Customize test AWS resources
 export TEST_BUCKET=my-test-bucket
-export TEST_TABLE=my-test-table
 
 # Debugging options
 export TEST_CLEANUP=false            # Don't cleanup resources after test
 export TEST_KEEP_CONTAINERS=true     # Keep containers running for debugging
 
 # Run with custom settings
-cargo test --test integration_test
-```
-
-### Expected Output
-
-A successful test run will show:
-```
-🚀 Starting audio_transcriber integration test
-📋 Test configuration: TestConfig { ... }
-🐳 Starting LocalStack container...
-✅ LocalStack started on port 4566
-🗄️ Setting up test infrastructure...
-✅ Created S3 bucket: test-input-bucket
-✅ Uploaded test audio file: test-audio-1692547200.wav
-✅ Created DynamoDB table: test-table
-✅ Inserted test data into DynamoDB
-🔨 Building audio_transcriber container...
-✅ Container built successfully
-🏃 Running audio_transcriber container...
-✅ Container completed successfully
-🔍 Verifying transcription results...
-📝 Transcription result structure: M({"segments": L([...])})
-✅ Found 1 transcription segments
-✅ Transcription segment structure is valid
-✅ All transcription verification checks passed!
-🎉 Integration test completed successfully!
+cargo test --test integration_test -- --ignored
 ```
 
 ## What the Tests Verify
@@ -116,7 +97,7 @@ A successful test run will show:
 ### Infrastructure Setup
 - ✅ LocalStack container starts successfully
 - ✅ S3 bucket creation and file upload
-- ✅ DynamoDB table creation and data insertion
+- ✅ Local Lambda invocation endpoint
 
 ### Container Operations
 - ✅ Audio transcriber container builds without errors
@@ -125,10 +106,10 @@ A successful test run will show:
 - ✅ Container processes audio files correctly
 
 ### Data Processing
-- ✅ Container reads silence segments from DynamoDB
+- ✅ Container requests timing metadata from the state Lambda
 - ✅ Container downloads audio files from S3
 - ✅ Container generates transcription using Whisper
-- ✅ Container writes transcription results back to DynamoDB
+- ✅ Container saves the complete transcription via the state Lambda
 
 ### Output Validation
 - ✅ Transcription structure matches expected format
@@ -174,7 +155,7 @@ These tests are designed to run in CI/CD environments:
 - name: Run Integration Tests
   run: |
     cd audio_transcriber
-    cargo test --test integration_test
+    cargo test --test integration_test -- --ignored
   env:
     TEST_BUILD_TIMEOUT: 1800
     TEST_RUN_TIMEOUT: 600
@@ -217,7 +198,7 @@ To add new integration test scenarios:
 - Verify AWS environment variables
 - Ensure LocalStack services are ready
 
-**"Transcription field not found in DynamoDB item"**
+**"Missing save_transcription request"**
 - Container may have failed silently
 - Check LocalStack connectivity
 - Verify audio file format is supported

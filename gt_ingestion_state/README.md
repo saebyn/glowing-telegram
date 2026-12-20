@@ -8,16 +8,24 @@ or database dependencies.
 ## Protocol
 
 Both requests and successful responses are JSON objects tagged by `operation`.
-The initial interface implements only these operations:
+The interface supports these operations:
 
 | Operation | Request fields | Successful response fields |
 | --- | --- | --- |
-| `get_transcription` | `recording_id` | `segments` |
+| `get_transcription_metadata` | `recording_id` | `metadata` containing `silence` and optional `duration` in seconds |
+| `save_transcription` | `recording_id`, `transcription` | No additional fields |
+| `get_transcription` | `recording_id` | `transcription` |
 | `save_summary` | `recording_id`, `summary` | No additional fields |
 
-For example, `{"operation":"get_transcription","recording_id":"recording-1"}`
-returns
-`{"operation":"get_transcription","segments":[{"start":0.0,"end":1.5,"text":"Hello"}]}`.
+Both transcription operations use the same complete `Transcription`. It contains
+`text`, `language`, and ordered `segments`. Each segment requires `start`, `end`,
+`text`, `tokens`, `temperature`, `avg_logprob`, `compression_ratio`, and
+`no_speech_prob`. The summarizer selects only start, end and text for its prompt.
+
+The audio worker uses the recording ID for both operations and reads the audio
+directly from S3 using its separate object key. Missing silence intervals or
+duration are independent fallbacks. If the metadata call fails, the worker
+transcribes the complete audio. Failed writes fail the job.
 
 The `summary` is a complete `SummarizationOutput`: `summary_context`,
 `summary_main_discussion`, `title`, `keywords`, `highlights`, `attentions`, and
@@ -25,7 +33,7 @@ The `summary` is a complete `SummarizationOutput`: `summary_context`,
 seconds representation. The JSON field names and structured summary contents
 are unchanged from the existing summarization worker.
 
-The host returns `{"operation":"save_summary"}` only after persistence
+The host returns the matching save operation tag only after persistence
 succeeds. Errors are returned through the direct-invocation Lambda runtime,
 which sets the invocation's `FunctionError` and returns a diagnostic payload.
 This is not an API Gateway HTTP response envelope.
@@ -33,8 +41,7 @@ This is not an API Gateway HTTP response envelope.
 ## Client
 
 Construct `Client::new(aws_sdk_lambda::Client::new(&aws_config), function_arn)`
-using a host-provided function ARN. Call `get_transcription(recording_id)` or
-`save_summary(recording_id, &summary)`. Each call uses synchronous
+using a host-provided function ARN. Each call uses synchronous
 `RequestResponse` invocation and awaits completion.
 
 The client distinguishes SDK invocation failures, Lambda handler failures,

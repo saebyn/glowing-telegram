@@ -1,12 +1,12 @@
-use aws_sdk_dynamodb::types::AttributeValue;
-use std::collections::HashMap;
+use axum::{Json, Router, routing::post};
+use gt_ingestion_state::{Request, Response, TranscriptionMetadata};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::localstack::LocalStack;
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 mod test_config;
 use test_config::TestConfig;
@@ -34,9 +34,7 @@ async fn test_audio_transcriber_with_real_audio() {
     println!("🐳 Starting LocalStack container...");
     let localstack = timeout(
         config.localstack_startup_timeout,
-        LocalStack::default()
-            .with_env_var("SERVICES", "s3,dynamodb")
-            .start(),
+        LocalStack::default().with_env_var("SERVICES", "s3").start(),
     )
     .await
     .expect("LocalStack startup timed out")
@@ -51,28 +49,17 @@ async fn test_audio_transcriber_with_real_audio() {
 
     // Set up AWS clients for LocalStack
     let endpoint_url = format!("http://localhost:{}", localstack_port);
-    let aws_config =
-        aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .endpoint_url(&endpoint_url)
-            .region("us-east-1")
-            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
-                "test", "test", None, None, "test",
-            ))
-            .load()
-            .await;
-
     let s3_client = aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::Config::builder()
             .behavior_version_latest()
             .force_path_style(true)
             .endpoint_url(&endpoint_url)
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
                 "test", "test", None, None, "test",
             ))
             .build(),
     );
-    let dynamodb_client = aws_sdk_dynamodb::Client::new(&aws_config);
 
     // Test identifiers
     let test_item_key =
@@ -107,43 +94,36 @@ async fn test_audio_transcriber_with_real_audio() {
         .expect("Failed to upload real audio file");
     println!("✅ Uploaded real audio file: {}", test_audio_key);
 
-    // Create DynamoDB table
-    dynamodb_client
-        .create_table()
-        .table_name(&config.test_table)
-        .key_schema(
-            aws_sdk_dynamodb::types::KeySchemaElement::builder()
-                .attribute_name("key")
-                .key_type(aws_sdk_dynamodb::types::KeyType::Hash)
-                .build()
-                .expect("Failed to build key schema"),
-        )
-        .attribute_definitions(
-            aws_sdk_dynamodb::types::AttributeDefinition::builder()
-                .attribute_name("key")
-                .attribute_type(
-                    aws_sdk_dynamodb::types::ScalarAttributeType::S,
-                )
-                .build()
-                .expect("Failed to build attribute definition"),
-        )
-        .billing_mode(aws_sdk_dynamodb::types::BillingMode::PayPerRequest)
-        .send()
-        .await
-        .expect("Failed to create DynamoDB table");
-
-    // Wait for table to be ready
-    sleep(config.dynamodb_table_creation_timeout).await;
-    println!("✅ Created DynamoDB table: {}", config.test_table);
-
-    // Insert minimal test data (no pre-existing silence data for real audio)
-    setup_minimal_test_dynamodb_data(
-        &dynamodb_client,
-        &config.test_table,
-        &test_item_key,
-    )
-    .await;
-    println!("✅ Inserted minimal test data into DynamoDB");
+    // The container uses real Whisper and S3 with a local Lambda Invoke endpoint.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state_url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let router = Router::new().route(
+        "/2015-03-31/functions/state/invocations",
+        post(move |body: axum::body::Bytes| {
+            let request: Request = serde_json::from_slice(&body).unwrap();
+            let tx = tx.clone();
+            async move {
+                let reply = match &request {
+                    Request::GetTranscriptionMetadata { .. } => {
+                        Response::GetTranscriptionMetadata {
+                            metadata: TranscriptionMetadata::default(),
+                        }
+                    }
+                    Request::SaveTranscription { .. } => {
+                        Response::SaveTranscription {}
+                    }
+                    _ => panic!("unexpected state operation"),
+                };
+                tx.send(request).await.unwrap();
+                Json(reply)
+            }
+        }),
+    );
+    let server =
+        tokio::spawn(
+            async move { axum::serve(listener, router).await.unwrap() },
+        );
 
     // Run the container with real audio
     println!("🏃 Running audio_transcriber container with real audio...");
@@ -153,7 +133,7 @@ async fn test_audio_transcriber_with_real_audio() {
             &config,
             &endpoint_url,
             &config.test_bucket,
-            &config.test_table,
+            &state_url,
             &test_item_key,
             &test_audio_key,
         ),
@@ -174,13 +154,40 @@ async fn test_audio_transcriber_with_real_audio() {
 
     // Verify results with expected content
     println!("🔍 Verifying real audio transcription results...");
-    verify_real_audio_transcription_results(
-        &dynamodb_client,
-        &config.test_table,
-        &test_item_key,
-        &container_output,
-    )
-    .await;
+    server.abort();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Request::GetTranscriptionMetadata {
+            recording_id: test_item_key.clone()
+        }
+    );
+    let Request::SaveTranscription {
+        recording_id,
+        transcription,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected save")
+    };
+    assert_eq!(recording_id, test_item_key);
+    assert_eq!(transcription.language, "en");
+    assert!(!transcription.segments.is_empty());
+    let text = transcription.text.to_lowercase();
+    let phrases = [
+        "test recording",
+        "audio transcriber",
+        "quick brown fox",
+        "lazy dog",
+        "testing",
+    ];
+    assert!(
+        phrases
+            .iter()
+            .filter(|phrase| text.contains(**phrase))
+            .count()
+            >= 3,
+        "unexpected transcription: {text}"
+    );
+    assert!(container_output.contains("Processing"));
 
     println!("🎉 Real audio integration test completed successfully!");
 
@@ -196,39 +203,11 @@ async fn test_audio_transcriber_with_real_audio() {
     }
 }
 
-async fn setup_minimal_test_dynamodb_data(
-    dynamodb_client: &aws_sdk_dynamodb::Client,
-    table_name: &str,
-    item_key: &str,
-) {
-    let mut item = HashMap::new();
-    item.insert("key".to_string(), AttributeValue::S(item_key.to_string()));
-
-    // Add minimal metadata (real audio will be analyzed by the transcriber)
-    let format_data = HashMap::from([(
-        "format_name".to_string(),
-        AttributeValue::S("wav".to_string()),
-    )]);
-    let metadata = HashMap::from([(
-        "format".to_string(),
-        AttributeValue::M(format_data),
-    )]);
-    item.insert("metadata".to_string(), AttributeValue::M(metadata));
-
-    dynamodb_client
-        .put_item()
-        .table_name(table_name)
-        .set_item(Some(item))
-        .send()
-        .await
-        .expect("Failed to insert minimal test data into DynamoDB");
-}
-
 async fn run_real_audio_transcriber_container(
     config: &TestConfig,
     endpoint_url: &str,
     bucket: &str,
-    table: &str,
+    state_url: &str,
     item_key: &str,
     audio_key: &str,
 ) -> Result<String, String> {
@@ -248,9 +227,11 @@ async fn run_real_audio_transcriber_container(
             "-e",
             &format!("INPUT_BUCKET={}", bucket),
             "-e",
-            &format!("DYNAMODB_TABLE={}", table),
+            "INGESTION_STATE_FUNCTION_ARN=state",
             "-e",
-            &format!("AWS_ENDPOINT_URL={}", endpoint_url),
+            &format!("AWS_ENDPOINT_URL_LAMBDA={state_url}"),
+            "-e",
+            &format!("AWS_ENDPOINT_URL_S3={}", endpoint_url),
             "-e",
             "DEVICE=cpu", // Use CPU for testing
             "-e",
@@ -291,134 +272,4 @@ async fn run_real_audio_transcriber_container(
     }
 
     Ok(stdout.to_string())
-}
-
-async fn verify_real_audio_transcription_results(
-    dynamodb_client: &aws_sdk_dynamodb::Client,
-    table_name: &str,
-    item_key: &str,
-    container_output: &str,
-) {
-    // Get the updated item from DynamoDB
-    let result = dynamodb_client
-        .get_item()
-        .table_name(table_name)
-        .key("key", AttributeValue::S(item_key.to_string()))
-        .send()
-        .await
-        .expect("Failed to get updated item from DynamoDB");
-
-    let item = result
-        .item
-        .expect("Item not found in DynamoDB after transcription");
-
-    // Verify transcription field exists
-    let transcription_attr = item
-        .get("transcription")
-        .expect("Transcription field not found in DynamoDB item");
-
-    println!(
-        "📝 Real audio transcription result: {:?}",
-        transcription_attr
-    );
-
-    // Verify transcription structure and content
-    match transcription_attr {
-        AttributeValue::M(transcription_map) => {
-            // Check for expected fields in transcription
-            assert!(
-                transcription_map.contains_key("segments"),
-                "Transcription should contain segments"
-            );
-
-            if let Some(AttributeValue::L(segments)) =
-                transcription_map.get("segments")
-            {
-                println!("✅ Found {} transcription segments", segments.len());
-
-                // Verify at least one segment exists
-                assert!(
-                    !segments.is_empty(),
-                    "At least one transcription segment should exist"
-                );
-
-                // Extract all transcribed text for content verification
-                let mut full_text = String::new();
-                for segment in segments {
-                    if let AttributeValue::M(segment_map) = segment {
-                        if let Some(AttributeValue::S(text)) =
-                            segment_map.get("text")
-                        {
-                            full_text.push_str(text);
-                            full_text.push(' ');
-                        }
-                    }
-                }
-
-                let full_text = full_text.to_lowercase();
-                println!("📝 Full transcribed text: {}", full_text);
-
-                // Verify expected key phrases from the test recording
-                let expected_phrases = [
-                    "test recording",
-                    "audio transcriber",
-                    "quick brown fox",
-                    "lazy dog",
-                    "testing",
-                ];
-
-                let mut found_phrases = 0;
-                for phrase in &expected_phrases {
-                    if full_text.contains(phrase) {
-                        println!("✅ Found expected phrase: '{}'", phrase);
-                        found_phrases += 1;
-                    } else {
-                        println!(
-                            "⚠️  Expected phrase not found: '{}'",
-                            phrase
-                        );
-                    }
-                }
-
-                // Require at least 3 out of 5 expected phrases to account for transcription variations
-                assert!(
-                    found_phrases >= 3,
-                    "Expected at least 3 out of 5 key phrases, found {} phrases in: {}",
-                    found_phrases,
-                    full_text
-                );
-
-                println!(
-                    "✅ Found {}/{} expected phrases in transcription",
-                    found_phrases,
-                    expected_phrases.len()
-                );
-            }
-
-            // Check for language detection
-            if let Some(AttributeValue::S(language)) =
-                transcription_map.get("language")
-            {
-                println!("✅ Detected language: {}", language);
-                assert_eq!(
-                    language, "en",
-                    "Expected English language detection"
-                );
-            }
-        }
-        _ => panic!(
-            "Transcription should be a map structure, got: {:?}",
-            transcription_attr
-        ),
-    }
-
-    // Verify container logs show expected behavior
-    assert!(
-        container_output.contains("Retrieved")
-            || container_output.contains("Processing")
-            || container_output.contains("Transcribing"),
-        "Container output should show processing activity"
-    );
-
-    println!("✅ All real audio transcription verification checks passed!");
 }

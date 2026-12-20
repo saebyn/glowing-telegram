@@ -6,6 +6,8 @@ import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+import { createIngestionState } from '../lib/appStack';
+import AudioTranscriberJobConstruct from '../lib/batch/audioTranscriberJob';
 import RepoStack from '../lib/repoStack';
 import StreamIngestionConstruct from '../lib/streamIngestion';
 import TaskMonitoringConstruct from '../lib/taskMonitoring';
@@ -26,16 +28,25 @@ function synthesizeIngestion(): Template {
     stack.formatArn({ service: 'batch', resource: 'job-definition', resourceName: `${name}:1` }),
   );
 
+  const metadata = table('Metadata', 'video-metadata');
+  const state = createIngestionState(stack, metadata, 'test-tag');
+  const audio = new AudioTranscriberJobConstruct(stack, 'Audio', {
+    outputBucket: s3.Bucket.fromBucketName(stack, 'Output', 'audio-output'),
+    ingestionState: state,
+    tagOrDigest: 'test-tag',
+  });
+
   new StreamIngestionConstruct(stack, 'Ingestion', {
+    ingestionState: state,
     taskMonitoring: new TaskMonitoringConstruct(stack, 'Monitoring', {
       tasksTable: table('Tasks', 'ingestion-tasks'),
     }),
-    audioTranscriberJob: job('audio'),
+    audioTranscriberJob: audio.jobDefinition,
     videoIngesterJob: job('video'),
     embeddingServiceJob: job('embedding'),
     cpuBatchJobQueue: queue('cpu'),
     gpuBatchJobQueue: queue('gpu'),
-    videoMetadataTable: table('Metadata', 'video-metadata'),
+    videoMetadataTable: metadata,
     streamsTable: table('Streams', 'streams'),
     videoArchive: s3.Bucket.fromBucketName(stack, 'Archive', 'video-archive'),
     openaiSecret: secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
@@ -62,6 +73,10 @@ function ingestionFunctions(template: Template) {
 function statementsFor(template: Template, functionId: string) {
   const functions = template.findResources('AWS::Lambda::Function');
   const roleId = functions[functionId].Properties.Role['Fn::GetAtt'][0];
+  return roleStatements(template, roleId);
+}
+
+function roleStatements(template: Template, roleId: string) {
   return Object.values(template.findResources('AWS::IAM::Policy'))
     .filter(policy => policy.Properties.Roles.some((role: { Ref: string }) => role.Ref === roleId))
     .flatMap(policy => policy.Properties.PolicyDocument.Statement);
@@ -158,4 +173,20 @@ test('provisions the ingestion state image repository through the existing RepoS
   Template.fromStack(stack).hasResourceProperties('AWS::ECR::Repository', {
     RepositoryName: 'glowing-telegram/ingestion-state-lambda',
   });
+});
+
+test('audio job invokes the same state function and retains only direct media reads', () => {
+  const template = synthesizeIngestion();
+  const { state } = ingestionFunctions(template);
+  const job = Object.values(template.findResources('AWS::Batch::JobDefinition'))[0];
+  const container = job.Properties.ContainerProperties;
+  const arn = { 'Fn::GetAtt': [state, 'Arn'] };
+  expect(container.Environment).toContainEqual({ Name: 'INGESTION_STATE_FUNCTION_ARN', Value: arn });
+  expect(container.Environment).not.toContainEqual(expect.objectContaining({ Name: 'DYNAMODB_TABLE' }));
+  const grants = roleStatements(template, container.JobRoleArn['Fn::GetAtt'][0]);
+  const invoke = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
+  expect(invoke).toHaveLength(1);
+  expect([invoke[0].Resource].flat()).toContainEqual(arn);
+  expect(JSON.stringify(grants)).toContain('s3:GetObject');
+  expect(JSON.stringify(grants)).not.toContain('dynamodb:');
 });

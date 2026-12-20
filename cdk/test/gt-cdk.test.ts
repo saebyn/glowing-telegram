@@ -227,11 +227,9 @@ test('Audio Transcriber Job Has Retry Attempts for Spot Instance Failures', () =
     grantRead: jest.fn(),
   } as unknown as cdk.aws_s3.IBucket;
 
-  const videoMetadataTable = {
-    tableName: 'test-table',
-    tableArn: 'arn:aws:dynamodb:us-west-2:123456789012:table/test-table',
-    grantReadWriteData: jest.fn(),
-  } as unknown as dynamodb.ITable;
+  const ingestionState = cdk.aws_lambda.Function.fromFunctionName(
+    stack, 'State', 'ingestion-state',
+  );
 
   // Import AudioTranscriberJobConstruct
   const AudioTranscriberJobConstruct = require('../lib/batch/audioTranscriberJob').default;
@@ -241,7 +239,7 @@ test('Audio Transcriber Job Has Retry Attempts for Spot Instance Failures', () =
     'TestAudioTranscriberJob',
     {
       outputBucket,
-      videoMetadataTable,
+      ingestionState,
       tagOrDigest: 'test-version',
     },
   );

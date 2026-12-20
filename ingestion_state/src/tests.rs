@@ -128,53 +128,107 @@ fn summary() -> SummarizationOutput {
 }
 
 #[tokio::test]
-async fn dispatches_get_transcription_using_existing_metadata_shape() {
+async fn complete_transcription_round_trips_through_existing_dynamodb_shape() {
+    let stored = json!({"M": {
+        "language":{"S":"en"}, "text":{"S":"Hello, 世界"},
+        "segments":{"L":[{"M":{
+            "start":{"N":"2.25"}, "end":{"N":"3.5"}, "text":{"S":"Hello, 世界"},
+            "tokens":{"L":[{"N":"42"},{"N":"7"},{"N":"42"}]},
+            "temperature":{"N":"0"}, "avg_logprob":{"N":"-0.25"},
+            "compression_ratio":{"N":"1.5"}, "no_speech_prob":{"N":"0.01"}
+        }}]}
+    }});
     let (app, server) = mock_dynamodb(
         "200 OK",
-        json!({
-            "Item": {
-                "key": {"S": RECORDING_ID},
-                "unrelated": {"S": "not returned"},
-                "transcription": {"M": {
-                    "language": {"S": "en"},
-                    "segments": {"L": [
-                        {"M": {
-                            "start": {"N": "2.25"},
-                            "end": {"N": "3.5"},
-                            "text": {"S": "Hello, 世界"},
-                            "id": {"N": "5"}
-                        }},
-                        {"M": {
-                            "start": {"N": "0"},
-                            "end": {"N": "1.125"},
-                            "text": {"S": "Original order is preserved"}
-                        }}
-                    ]}
-                }}
-            }
-        }),
+        json!({"Item":{
+            "key":{"S":RECORDING_ID}, "transcription":stored
+        }}),
     )
     .await;
-    let result = handler(&app, event(get_transcription())).await.unwrap();
+    let Response::GetTranscription { transcription } =
+        handler(&app, event(get_transcription())).await.unwrap()
+    else {
+        panic!("wrong response")
+    };
+    assert_eq!(transcription.segments[0].tokens, [42.0, 7.0, 42.0]);
+    let read = server.await.unwrap();
+    assert!(read.headers.contains("DynamoDB_20120810.GetItem"));
+    assert_eq!(read.body["Key"], json!({"key":{"S":RECORDING_ID}}));
+    let (app, server) = mock_dynamodb("200 OK", json!({})).await;
+    let write = Request::SaveTranscription {
+        recording_id: RECORDING_ID.into(),
+        transcription,
+    };
     assert_eq!(
-        serde_json::to_value(result).unwrap(),
-        json!({
-            "operation": "get_transcription",
-            "segments": [
-                {"start": 2.25, "end": 3.5, "text": "Hello, 世界"},
-                {"start": 0.0, "end": 1.125, "text": "Original order is preserved"}
-            ]
-        })
+        handler(&app, event(write.clone())).await.unwrap(),
+        Response::SaveTranscription {}
     );
     let request = server.await.unwrap();
-    assert!(request.headers.contains("DynamoDB_20120810.GetItem"));
+    assert!(request.headers.contains("DynamoDB_20120810.UpdateItem"));
     assert_eq!(
         request.body,
         json!({
-            "TableName": "recording-metadata",
-            "Key": {"key": {"S": RECORDING_ID}}
+            "TableName":"recording-metadata", "Key":{"key":{"S":RECORDING_ID}},
+            "UpdateExpression":"SET transcription = :t",
+            "ExpressionAttributeValues":{":t":stored}
         })
     );
+    let (app, server) = mock_dynamodb(
+        "400 Bad Request",
+        json!({"__type":"ResourceNotFoundException"}),
+    )
+    .await;
+    assert!(handler(&app, event(write)).await.is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timing_fields_degrade_independently() {
+    let silence =
+        json!({"L":[{"M":{"start":{"N":"1.25"},"end":{"N":"3"}}},{"M":{}}]});
+    let metadata = json!({"M":{"format":{"M":{"duration":{"N":"12.25"}}}}});
+    let interval = Silence {
+        start: Some(1.25),
+        end: Some(3.0),
+    };
+    for (item, expected, duration) in [
+        (
+            json!({"silence":silence, "metadata":metadata}),
+            vec![interval.clone()],
+            Some(12.25),
+        ),
+        (
+            json!({"silence":silence, "metadata":{"S":"bad"}}),
+            vec![interval],
+            None,
+        ),
+        (json!({"metadata":metadata}), vec![], Some(12.25)),
+        (
+            json!({"silence":{"L":[{"M":{"start":{"N":"bad"},"end":{"N":"1"}}}]}, "metadata":metadata}),
+            vec![],
+            Some(12.25),
+        ),
+        (json!({"key":{"S":RECORDING_ID}}), vec![], None),
+    ] {
+        let (app, server) =
+            mock_dynamodb("200 OK", json!({"Item":item})).await;
+        let request = Request::GetTranscriptionMetadata {
+            recording_id: RECORDING_ID.into(),
+        };
+        assert_eq!(
+            handler(&app, event(request)).await.unwrap(),
+            Response::GetTranscriptionMetadata {
+                metadata: TranscriptionMetadata {
+                    silence: expected,
+                    duration
+                }
+            }
+        );
+        assert_eq!(
+            server.await.unwrap().body["Key"],
+            json!({"key":{"S":RECORDING_ID}})
+        );
+    }
 }
 
 #[tokio::test]
@@ -220,13 +274,19 @@ async fn empty_transcription_remains_valid() {
     let (app, server) = mock_dynamodb(
         "200 OK",
         json!({
-            "Item": {"transcription": {"M": {"segments": {"L": []}}}}
+            "Item": {"transcription": {"M": {"language":{"S":"en"},"text":{"S":""},"segments": {"L": []}}}}
         }),
     )
     .await;
     assert_eq!(
         handler(&app, event(get_transcription())).await.unwrap(),
-        Response::GetTranscription { segments: vec![] }
+        Response::GetTranscription {
+            transcription: Transcription {
+                language: "en".into(),
+                text: String::new(),
+                segments: vec![]
+            }
+        }
     );
     server.await.unwrap();
 }

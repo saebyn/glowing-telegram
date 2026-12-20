@@ -1,14 +1,16 @@
 //! The GT host implementation of the ingestion state interface.
 //!
 //! This direct-invocation Lambda owns the mapping between the shared
-//! ingestion contract and GT's existing recording metadata in DynamoDB.
+//! ingestion contract and GT's existing recording metadata in `DynamoDB`.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use gt_ingestion_state::{
-    Request, Response, SummarizationOutput, TranscriptionSegment,
+    Request, Response, Silence, SummarizationOutput, Transcription,
+    TranscriptionMetadata,
 };
 use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
 struct Config {
@@ -59,10 +61,37 @@ async fn handler(
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
     match event.payload {
+        Request::GetTranscriptionMetadata { recording_id } => {
+            let item = recording(app_context, recording_id).await?;
+            Ok(Response::GetTranscriptionMetadata {
+                metadata: timing(&item),
+            })
+        }
         Request::GetTranscription { recording_id } => {
-            let segments =
-                retrieve_transcription(app_context, recording_id).await?;
-            Ok(Response::GetTranscription { segments })
+            let mut item = recording(app_context, recording_id).await?;
+            let value = item.remove("transcription").ok_or(ErrorResponse(
+                "ItemNotFound",
+                "Transcription not found",
+            ))?;
+            if !value.as_m().is_ok_and(|map| map.contains_key("segments")) {
+                return Err(ErrorResponse(
+                    "InvalidInput",
+                    "Invalid transcription format",
+                ));
+            }
+            let transcription = serde_dynamo::from_attribute_value(value)
+                .map_err(|_| {
+                    ErrorResponse("InvalidInput", "Invalid transcription")
+                })?;
+            Ok(Response::GetTranscription { transcription })
+        }
+        Request::SaveTranscription {
+            recording_id,
+            transcription,
+        } => {
+            save_transcription(app_context, recording_id, transcription)
+                .await?;
+            Ok(Response::SaveTranscription {})
         }
         Request::SaveSummary {
             recording_id,
@@ -74,11 +103,11 @@ async fn handler(
     }
 }
 
-async fn retrieve_transcription(
+async fn recording(
     app_context: &AppContext,
     recording_id: String,
-) -> Result<Vec<TranscriptionSegment>, ErrorResponse> {
-    let video_clip_record = app_context
+) -> Result<HashMap<String, AttributeValue>, ErrorResponse> {
+    app_context
         .dynamodb
         .get_item()
         .table_name(&app_context.config.metadata_table_name)
@@ -87,26 +116,62 @@ async fn retrieve_transcription(
         .await
         .or(Err(ErrorResponse("ItemNotFound", "Video clip not found")))?
         .item
-        .ok_or(ErrorResponse("ItemNotFound", "Video clip not found"))?;
+        .ok_or(ErrorResponse("ItemNotFound", "Video clip not found"))
+}
 
-    let transcription = video_clip_record
-        .get("transcription")
-        .ok_or(ErrorResponse("ItemNotFound", "Transcription not found"))?;
+// A bad duration must not discard usable silence intervals, or vice versa.
+fn timing(item: &HashMap<String, AttributeValue>) -> TranscriptionMetadata {
+    let duration = item
+        .get("metadata")
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("format")?.as_m().ok())
+        .and_then(|m| m.get("duration")?.as_n().ok()?.parse().ok());
+    let silence = item
+        .get("silence")
+        .and_then(|v| v.as_l().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let map = v.as_m().ok()?;
+            Some((
+                map.get("start")?.as_n().ok()?,
+                map.get("end")?.as_n().ok()?,
+            ))
+        })
+        .map(|(start, end)| {
+            Ok(Silence {
+                start: Some(start.parse()?),
+                end: Some(end.parse()?),
+            })
+        })
+        .collect::<Result<Vec<_>, std::num::ParseFloatError>>()
+        .unwrap_or_default();
+    TranscriptionMetadata { silence, duration }
+}
 
-    let transcription_segments = transcription
-        .as_m()
-        .map_err(|_| {
-            ErrorResponse("InvalidInput", "Invalid transcription format")
-        })?
-        .get("segments")
-        .ok_or(ErrorResponse(
-            "InvalidInput",
-            "Invalid transcription format",
-        ))?
-        .clone();
-
-    serde_dynamo::from_attribute_value(transcription_segments)
-        .or(Err(ErrorResponse("InvalidInput", "Invalid transcription")))
+async fn save_transcription(
+    app_context: &AppContext,
+    recording_id: String,
+    transcription: Transcription,
+) -> Result<(), ErrorResponse> {
+    let value: AttributeValue =
+        serde_dynamo::to_attribute_value(transcription).map_err(|_| {
+            ErrorResponse("InvalidInput", "Invalid transcription")
+        })?;
+    app_context
+        .dynamodb
+        .update_item()
+        .table_name(&app_context.config.metadata_table_name)
+        .key("key", AttributeValue::S(recording_id))
+        .update_expression("SET transcription = :t")
+        .expression_attribute_values(":t", value)
+        .send()
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "Failed to persist transcription");
+            ErrorResponse("ServerError", "Failed to persist transcription")
+        })?;
+    Ok(())
 }
 
 async fn save_summary(
