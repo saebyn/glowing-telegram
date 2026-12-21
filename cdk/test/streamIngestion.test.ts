@@ -294,8 +294,7 @@ test('routes workflow persistence through the adapter and preserves worker input
   });
   expect(audio.Next).toBe('Summarize Transcription');
   expect(states['Generate Embeddings'].Parameters.Parameters).toEqual({ 'video_key.$': recordingId });
-  expect(states['Increment index'].Parameters['start_time.$'])
-    .toBe('States.MathAdd($.iterator.start_time, $.recording.duration)');
+  expect(states['Increment index'].Next).toBe('Loop over Videos');
   const task = states['Summarize Transcription'];
   expect(task.Parameters.Payload).toEqual({
     'input_key.$': recordingId,
@@ -307,6 +306,31 @@ test('routes workflow persistence through the adapter and preserves worker input
     'transcription.$': '$.Payload.transcription_context',
   });
   expect(task.ResultPath).toBe('$.context');
+});
+
+test('accumulates fractional seconds across recordings without rounding each duration', async () => {
+  const { child: { states } } = workflows();
+  const advance = states['Increment index'];
+  expect(advance.QueryLanguage).toBe('JSONata');
+  const stream = {
+    stream_id: 's',
+    context: { transcription: 'prompt', summarization: 'summary' },
+    recordings: ['a', 'b', 'c', 'd'].map(recording_id => ({ recording_id })),
+  };
+  let iterator = states['Initialize processing'].Output.iterator;
+  const cases = [
+    { duration: 1200.4, nextStart: 1200.4 },
+    { duration: 1200.4, nextStart: 2400.8 },
+    { duration: 0.75, nextStart: 2401.55 },
+    { duration: 2, nextStart: 2403.55 },
+  ];
+  for (const [index, { duration, nextStart }] of cases.entries()) {
+    const result = await evaluate(advance.Output, { ...stream, iterator, recording: { duration } });
+    expect(result).toMatchObject(stream);
+    iterator = result.iterator;
+    expect(iterator.index).toBe(index + 1);
+    expect(iterator.start_time).toBeCloseTo(nextStart, 8);
+  }
 });
 
 test('provisions the ingestion state image repository through the existing RepoStack', () => {

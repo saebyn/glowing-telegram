@@ -469,14 +469,14 @@ def handler(event, context):
       },
     );
 
-    const incrementIndex = new stepfunctions.Pass(this, 'Increment index', {
-      comment: 'Increment the iterator index',
-      parameters: {
-        'index.$': 'States.MathAdd(1, $.iterator.index)',
-        'start_time.$':
-          'States.MathAdd($.iterator.start_time, $.recording.duration)',
-      },
-      resultPath: '$.iterator',
+    const incrementIndex = stepfunctions.Pass.jsonata(this, 'Increment index', {
+      comment: 'Advance to the next recording while preserving fractional seconds',
+      outputs: `{% $merge([$states.input, {
+        "iterator": {
+          "index": $states.input.iterator.index + 1,
+          "start_time": $states.input.iterator.start_time + $states.input.recording.duration
+        }
+      }]) %}`,
     });
 
     // Check S3 object storage class
