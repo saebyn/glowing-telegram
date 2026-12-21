@@ -35,7 +35,9 @@ interface StreamIngestionConstructProps {
 }
 
 export default class StreamIngestionConstruct extends Construct {
-  stepFunction: stepfunctions.StateMachine;
+  readonly stepFunction: stepfunctions.StateMachine;
+  readonly processing: stepfunctions.StateMachine;
+  private readonly ingestionState: lambda.IFunction;
 
   constructor(
     scope: Construct,
@@ -43,6 +45,7 @@ export default class StreamIngestionConstruct extends Construct {
     props: StreamIngestionConstructProps,
   ) {
     super(scope, id);
+    this.ingestionState = props.ingestionState;
 
     const summarizeTranscription = new ServiceLambda(
       this,
@@ -99,16 +102,27 @@ The summary you generate must be not only informational for content review but a
       },
     );
 
+    this.processing = new stepfunctions.StateMachine(this, 'RecordingProcessing', {
+      tracingEnabled: true,
+      stateMachineType: stepfunctions.StateMachineType.STANDARD,
+      definitionBody: this.processingWorkflow(props, summarizeTranscription.lambda),
+      logs: {
+        destination: new logs.LogGroup(this, 'ProcessingLogs', {
+          retention: LOG_RETENTION,
+          removalPolicy: cdk.RemovalPolicy.DESTROY,
+        }),
+        level: stepfunctions.LogLevel.ERROR,
+        includeExecutionData: true,
+      },
+    });
+
     this.stepFunction = new stepfunctions.StateMachine(
       this,
       'StreamIngestionStateMachine',
       {
         tracingEnabled: true,
         stateMachineType: stepfunctions.StateMachineType.STANDARD,
-        definitionBody: this.stateMachine({
-          summarizeTranscription: summarizeTranscription.lambda,
-          ...props,
-        }),
+        definitionBody: this.discoveryWorkflow(props),
         logs: {
           destination: stepFunctionLogGroup,
           level: stepfunctions.LogLevel.ERROR,
@@ -117,7 +131,7 @@ The summary you generate must be not only informational for content review but a
       },
     );
 
-    this.stepFunction.addToRolePolicy(
+    this.processing.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['batch:SubmitJob', 'batch:DescribeJobs'],
         resources: [
@@ -130,7 +144,7 @@ The summary you generate must be not only informational for content review but a
       }),
     );
 
-    this.stepFunction.addToRolePolicy(
+    this.processing.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['batch:TerminateJob'],
         resources: ['*'],
@@ -221,16 +235,24 @@ def handler(event, context):
     );
   }
 
-  stateMachine(
-    props: StreamIngestionConstructProps & {
-      summarizeTranscription: lambda.IFunction;
-    },
-  ): stepfunctions.DefinitionBody {
+  private stateTask(
+    name: string,
+    operation: string,
+    fields: Record<string, string>,
+    resultPath = stepfunctions.JsonPath.DISCARD,
+    resultSelector?: Record<string, string>,
+  ) {
+    return new tasks.LambdaInvoke(this, name, {
+      lambdaFunction: this.ingestionState,
+      payload: stepfunctions.TaskInput.fromObject({ operation, ...fields }),
+      resultPath,
+      resultSelector,
+    });
+  }
+
+  private discoveryWorkflow(props: StreamIngestionConstructProps): stepfunctions.DefinitionBody {
     const setUpState = new stepfunctions.Pass(this, 'Set up state', {
-      comment:
-        'Set up the initial state with the iterator, context, and stream ID',
       parameters: {
-        iterator: { index: 0, start_time: 0 },
         context: {
           'transcription.$': '$.initialPrompt',
           'summarization.$': '$.initialSummary',
@@ -261,24 +283,11 @@ def handler(event, context):
       },
     );
 
-    const stateTask = (
-      name: string,
-      operation: string,
-      fields: Record<string, string>,
-      resultPath = stepfunctions.JsonPath.DISCARD,
-      resultSelector?: Record<string, string>,
-    ) => new tasks.LambdaInvoke(this, name, {
-      lambdaFunction: props.ingestionState,
-      payload: stepfunctions.TaskInput.fromObject({ operation, ...fields }),
-      resultPath,
-      resultSelector,
-    });
-
-    const getSource = stateTask('Get stream ingestion source', 'get_stream_ingestion_source', {
+    const getSource = this.stateTask('Get stream ingestion source', 'get_stream_ingestion_source', {
       'stream_id.$': '$.stream_id',
     }, '$.source', { 'prefix.$': '$.Payload.source.prefix' });
 
-    const setCount = stateTask('Set recording count', 'set_recording_count', {
+    const setCount = this.stateTask('Set recording count', 'set_recording_count', {
       'stream_id.$': '$.stream_id',
       'count.$': '$.count',
     });
@@ -300,20 +309,79 @@ def handler(event, context):
       },
     );
 
-    const parseVideoKeys = new stepfunctions.Pass(this, 'Parse video keys', {
-      comment: 'Parse the video keys and set the iterator count',
-      parameters: {
-        'videoKeys.$': '$.listResult.Contents[*].Key',
-        'count.$': 'States.ArrayLength($.listResult.Contents[*].Key)',
-        'context.$': '$.context',
-        'stream_id.$': '$.stream_id',
-        'iterator.$': '$.iterator',
+    // GT uses the archive key as both the persistent ID and output namespace.
+    // Array construction keeps single-file streams as a one-element list.
+    const prepare = stepfunctions.Pass.jsonata(this, 'Prepare recordings', {
+      outputs: {
+        stream_id: '{% $states.input.stream_id %}',
+        initial_context: '{% $states.input.context %}',
+        speech_track_number: 1,
+        count: '{% $count($states.input.listResult.Contents) %}',
+        recordings: `{% [$states.input.listResult.Contents.{
+          "recording_id": Key, "input_key": Key, "output_key": Key
+        }] %}`,
       },
-      resultPath: '$',
+    });
+    const process = new tasks.StepFunctionsStartExecution(this, 'Process recordings', {
+      stateMachine: this.processing,
+      integrationPattern: stepfunctions.IntegrationPattern.RUN_JOB,
+      input: stepfunctions.TaskInput.fromObject({
+        'stream_id.$': '$.stream_id',
+        'recordings.$': '$.recordings',
+        'speech_track_number.$': '$.speech_track_number',
+        'initial_context.$': '$.initial_context',
+      }),
+      outputPath: '$.Output',
     });
 
-    const recordingId = 'States.ArrayGetItem($.videoKeys, $.iterator.index)';
-    const getRecordingInfo = stateTask(
+    return stepfunctions.DefinitionBody.fromChainable(setUpState
+      .next(sendStartEvent)
+      .next(getSource)
+      .next(listVideoObjects)
+      .next(prepare)
+      .next(setCount)
+      .next(process));
+  }
+
+  private processingWorkflow(
+    props: StreamIngestionConstructProps,
+    summarizeTranscription: lambda.IFunction,
+  ): stepfunctions.DefinitionBody {
+    const validate = stepfunctions.Choice.jsonata(this, 'Validate processing input');
+    const valid = stepfunctions.Condition.jsonata(`{% (
+      $in := $states.input;
+      $items := $in.recordings;
+      $nonempty := function($v) { $type($v) = 'string' and $v != '' };
+      $track := $in.speech_track_number;
+      $context := $in.initial_context;
+      $optionalText := function($v) { $not($exists($v)) or $type($v) = 'string' };
+      $nonempty($in.stream_id) and $type($items) = 'array' and $count($items) > 0
+        and ($not($exists($context)) or $type($context) = 'object')
+        and $optionalText($context.transcription) and $optionalText($context.summarization)
+        and $type($track) = 'number' and $track >= 0 and $track <= 4294967295 and $floor($track) = $track
+        and $count($items[$nonempty(recording_id) and $nonempty(input_key) and $nonempty(output_key)]) = $count($items)
+        and $count($distinct($items.recording_id)) = $count($items)
+        and $count($distinct($items.output_key)) = $count($items)
+    ) %}`);
+    const initialize = stepfunctions.Pass.jsonata(this, 'Initialize processing', {
+      outputs: {
+        stream_id: '{% $states.input.stream_id %}',
+        recordings: '{% $states.input.recordings %}',
+        speech_track_number: '{% $states.input.speech_track_number %}',
+        count: '{% $count($states.input.recordings) %}',
+        iterator: { index: 0, start_time: 0 },
+        context: {
+          transcription: `{% $states.input.initial_context.transcription ? $states.input.initial_context.transcription : '' %}`,
+          summarization: `{% $states.input.initial_context.summarization ? $states.input.initial_context.summarization : '' %}`,
+        },
+      },
+    });
+    const selectRecording = new stepfunctions.Pass(this, 'Select recording', {
+      parameters: { 'item.$': 'States.ArrayGetItem($.recordings, $.iterator.index)' },
+      resultPath: '$.current',
+    });
+    const recordingId = '$.current.item.recording_id';
+    const getRecordingInfo = this.stateTask(
       'Get recording ingestion info',
       'get_recording_ingestion_info',
       { 'recording_id.$': recordingId },
@@ -324,11 +392,12 @@ def handler(event, context):
       },
     );
 
-    const setStartTime = stateTask('Set recording start time', 'set_recording_start_time', {
+    const setStartTime = this.stateTask('Set recording start time', 'set_recording_start_time', {
       'recording_id.$': recordingId,
       'start_time.$': '$.iterator.start_time',
     });
 
+    // Keep GT's synchronous invalidation here until lifecycle events are separated.
     const invalidatePlaylistCache = new tasks.CallAwsService(
       this,
       'Invalidate CloudFront Distribution',
@@ -373,7 +442,7 @@ def handler(event, context):
           '$.iterator.index',
           '$.count',
         ),
-        getRecordingInfo,
+        selectRecording,
       )
       .otherwise(new stepfunctions.Succeed(this, 'Success'));
 
@@ -382,7 +451,7 @@ def handler(event, context):
       'Summarize Transcription',
       {
         comment: 'Invoke the summarizeTranscription Lambda',
-        lambdaFunction: props.summarizeTranscription,
+        lambdaFunction: summarizeTranscription,
         payload: stepfunctions.TaskInput.fromObject({
           'input_key.$': recordingId,
           transcription_context: stepfunctions.JsonPath.stringAt(
@@ -400,14 +469,14 @@ def handler(event, context):
       },
     );
 
-    const incrementIndex = new stepfunctions.Pass(this, 'Increment index', {
-      comment: 'Increment the iterator index',
-      parameters: {
-        'index.$': 'States.MathAdd(1, $.iterator.index)',
-        'start_time.$':
-          'States.MathAdd($.iterator.start_time, $.recording.duration)',
-      },
-      resultPath: '$.iterator',
+    const incrementIndex = stepfunctions.Pass.jsonata(this, 'Increment index', {
+      comment: 'Advance to the next recording while preserving fractional seconds',
+      outputs: `{% $merge([$states.input, {
+        "iterator": {
+          "index": $states.input.iterator.index + 1,
+          "start_time": $states.input.iterator.start_time + $states.input.recording.duration
+        }
+      }]) %}`,
     });
 
     // Check S3 object storage class
@@ -420,7 +489,7 @@ def handler(event, context):
         action: 'headObject',
         parameters: {
           Bucket: props.videoArchive.bucketName,
-          Key: stepfunctions.JsonPath.stringAt('$.key'),
+          Key: stepfunctions.JsonPath.stringAt('$.input_key'),
         },
         iamAction: 's3:GetObject',
         iamResources: [
@@ -440,7 +509,7 @@ def handler(event, context):
         action: 'headObject',
         parameters: {
           Bucket: props.videoArchive.bucketName,
-          Key: stepfunctions.JsonPath.stringAt('$.key'),
+          Key: stepfunctions.JsonPath.stringAt('$.input_key'),
         },
         iamAction: 's3:GetObject',
         iamResources: [
@@ -534,7 +603,7 @@ def handler(event, context):
               action: 'restoreObject',
               parameters: {
                 Bucket: props.videoArchive.bucketName,
-                Key: stepfunctions.JsonPath.stringAt('$.key'),
+                Key: stepfunctions.JsonPath.stringAt('$.input_key'),
                 RestoreRequest: {
                   Days: 1,
                   GlacierJobParameters: {
@@ -565,11 +634,13 @@ def handler(event, context):
       );
 
     const ingestAllVideos = new stepfunctions.Map(this, 'Ingest all videos', {
-      itemsPath: '$.videoKeys',
+      itemsPath: '$.recordings',
       itemSelector: {
-        'key.$': '$$.Map.Item.Value',
+        'recording_id.$': '$$.Map.Item.Value.recording_id',
+        'input_key.$': '$$.Map.Item.Value.input_key',
+        'output_key.$': '$$.Map.Item.Value.output_key',
         'stream_id.$': '$.stream_id',
-        'count.$': '$.count',
+        'speech_track_number.$': "States.Format('{}', $.speech_track_number)",
       },
       resultPath: stepfunctions.JsonPath.DISCARD,
     }).itemProcessor(
@@ -580,31 +651,31 @@ def handler(event, context):
             jobDefinitionArn: props.videoIngesterJob.jobDefinitionArn,
             jobQueueArn: props.cpuBatchJobQueue.jobQueueArn,
             payload: stepfunctions.TaskInput.fromObject({
-              'key.$': '$.key',
+              'recording_id.$': '$.recording_id',
+              'input_key.$': '$.input_key',
+              'output_key.$': '$.output_key',
+              'speech_track_number.$': '$.speech_track_number',
             }),
             jobName: 'ingest-video',
             resultPath: stepfunctions.JsonPath.DISCARD,
           }),
         )
         .next(
-          stateTask('Associate recording', 'associate_recording', {
-            'recording_id.$': '$.key',
+          this.stateTask('Associate recording', 'associate_recording', {
+            'recording_id.$': '$.recording_id',
             'stream_id.$': '$.stream_id',
           }),
         ),
     );
 
-    const chain = setUpState
-      .next(sendStartEvent)
-      .next(getSource)
-      .next(listVideoObjects)
-      .next(parseVideoKeys)
-      .next(setCount)
+    validate.when(valid, initialize).otherwise(new stepfunctions.Fail(this, 'Invalid ingestion input'));
+    initialize
       .next(ingestAllVideos)
       .next(invalidatePlaylistCache)
-      .next(loopOverVideos.afterwards());
+      .next(loopOverVideos);
 
-    getRecordingInfo
+    selectRecording
+      .next(getRecordingInfo)
       .next(setStartTime)
       .next(
         new tasks.BatchSubmitJob(this, 'Transcribe Audio to Text', {
@@ -636,6 +707,6 @@ def handler(event, context):
       .next(incrementIndex)
       .next(loopOverVideos);
 
-    return stepfunctions.DefinitionBody.fromChainable(chain);
+    return stepfunctions.DefinitionBody.fromChainable(validate);
   }
 }

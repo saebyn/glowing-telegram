@@ -11,6 +11,8 @@ keywords = ["rust", "glowing-telegram", "video", "ingestor"]
 categories = ["web-programming"]
 
 [dependencies]
+sha2 = "0.11"
+hex = "0.4"
 gt_ffmpeg = { path = "../gt_ffmpeg" }
 aws-sdk-s3 = { workspace = true }
 gt_ingestion_state = { path = "../gt_ingestion_state" }

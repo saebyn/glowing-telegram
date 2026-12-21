@@ -8,6 +8,32 @@ depend on this package; this package must never depend on the app.
 The package is intended for public distribution on npm. Constructs are added
 incrementally.
 
+## Stream ingestion input
+
+The package exports the processing workflow input types. The host discovers
+the source objects and supplies an ordered list of recordings.
+
+```ts
+import type { StreamIngestionInput } from '@saebyn/glowing-telegram-cdk-constructs';
+
+const input: StreamIngestionInput = {
+  stream_id: 'session-1',
+  speech_track_number: 0,
+  recordings: [
+    { recording_id: 'r1', input_key: 'uploads/a.mkv', output_key: 'recordings/r1' },
+    { recording_id: 'r2', input_key: 'uploads/b.mkv', output_key: 'recordings/r2' },
+  ],
+  initial_context: { transcription: 'Project vocabulary' },
+};
+```
+
+Supply at least one recording. Each recording ID and each output key must be
+unique within the request. Use stable host IDs for state operations and keys
+relative to the configured input and output buckets. The worker adds media
+prefixes to the output key. Speech track numbers are zero-based audio indices
+and apply to every recording. Optional transcription and summarization context
+strings default to empty. Array order determines the sequential processing order.
+
 ## ServiceLambda
 
 `ServiceLambda` runs an ECR image with JSON logging, a dedicated CloudWatch log
