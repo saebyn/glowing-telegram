@@ -27,7 +27,7 @@ test('the packed package can be type-checked and loaded by a standalone CDK app'
   }
 
   writeFileSync(join(consumerDir, 'package.json'), JSON.stringify({ private: true }));
-  for (const file of ['consumer.ts', 'ingestion.ts', 'youtubeConnections.ts', 'youtubeUploadPipeline.ts']) {
+  for (const file of ['consumer.ts', 'ingestion.ts', 'ingestionState.ts', 'youtubeConnections.ts', 'youtubeUploadPipeline.ts']) {
     copyFileSync(join(packageDir, 'fixtures', file), join(consumerDir, file));
   }
   runNode([
@@ -40,7 +40,7 @@ test('the packed package can be type-checked and loaded by a standalone CDK app'
 
   runNode([
     require.resolve('typescript/bin/tsc'),
-    '--strict', '--target', 'ES2020', '--module', 'Node16', 'consumer.ts',
+    '--strict', '--target', 'ES2020', '--module', 'Node16', 'consumer.ts', 'ingestionState.ts',
   ], consumerDir);
   runNode(['consumer.js'], consumerDir);
 

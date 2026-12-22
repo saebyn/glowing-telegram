@@ -10,7 +10,15 @@ readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+typescript = ["dep:ts-rs"]
+
+[[example]]
+name = "export_typescript"
+required-features = ["typescript"]
+
 [dependencies]
+ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
 aws-sdk-lambda = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
