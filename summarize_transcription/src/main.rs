@@ -30,6 +30,7 @@ struct Config {
 
 #[derive(Deserialize, Debug)]
 struct Request {
+    summarization_instructions: Option<String>,
     input_key: String,
     transcription_context: String,
     summarization_context: String,
@@ -186,7 +187,7 @@ async fn summarize(
             ChatMessage::System {
                 name: None,
                 content: ChatMessageContent::Text(
-                    config.openai_instructions.clone(),
+                    payload.summarization_instructions.unwrap_or_else(|| config.openai_instructions.clone()),
                 ),
             },
             ChatMessage::User {

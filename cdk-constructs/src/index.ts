@@ -6,4 +6,8 @@ export { YouTubeConnections, YOUTUBE_CONNECTION_EVENT_TYPES } from './youtubeCon
 export type { YouTubeConnectionsProps } from './youtubeConnections';
 export { YouTubeUploadPipeline, YOUTUBE_UPLOAD_EVENT_TYPES } from './youtubeUploadPipeline';
 export type { YouTubeUploadPipelineProps } from './youtubeUploadPipeline';
-export type { IngestionContext, IngestionRecording, StreamIngestionInput } from './streamIngestion';
+export { StreamIngestionPipeline, ingestionImagesFromRelease } from './streamIngestion';
+export type {
+  IngestionContext, IngestionImage, IngestionRecording, IngestionWorkerImages,
+  StreamIngestionInput, StreamIngestionOutput, StreamIngestionPipelineProps,
+} from './streamIngestion';

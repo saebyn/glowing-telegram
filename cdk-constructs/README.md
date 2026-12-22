@@ -8,7 +8,40 @@ depend on this package; this package must never depend on the app.
 The package is intended for public distribution on npm. Constructs are added
 incrementally.
 
-## Stream ingestion input
+## StreamIngestionPipeline
+
+The host supplies an ingestion state Lambda, originals and derived media buckets,
+a Fargate CPU queue, an EC2 GPU queue, an OpenAI secret and four ECR images.
+The pipeline creates the three Batch job definitions, summarization Lambda,
+Standard state machine, lifecycle reporting, logs and IAM grants. It neither
+copies nor expires originals. It can request restoration of archived originals.
+The host controls retention, recording discovery and the order of playback.
+
+```ts
+import {
+  StreamIngestionPipeline, ingestionImagesFromRelease,
+} from '@saebyn/glowing-telegram-cdk-constructs';
+
+const images = ingestionImagesFromRelease(stack, {
+  repositoryPrefix: 'example', version: 'v1',
+});
+const pipeline = new StreamIngestionPipeline(stack, 'Processing', {
+  ingestionState, originalsBucket, mediaBucket, cpuJobQueue, gpuJobQueue,
+  openaiSecret, images,
+});
+pipeline.stateMachine.grantStartExecution(caller);
+```
+
+The helper imports the video-ingestor, audio-transcription, embedding-service and
+summarize-transcription-lambda repositories under the supplied prefix. Reuse the
+returned references for multiple pipelines or provide individual
+`{ repository, tagOrDigest }` entries for `videoIngestor`, `audioTranscriber`,
+`embeddingService` and `summarizeTranscription`. The host builds and publishes
+compatible images. The state function implements the ingestion state protocol,
+including associate_recording, get_recording_ingestion_info and
+set_recording_start_time, plus worker persistence operations.
+
+### Execution contract
 
 The package exports the processing workflow input types. The host discovers
 the source objects and supplies an ordered list of recordings.
@@ -33,6 +66,37 @@ relative to the configured input and output buckets. The worker adds media
 prefixes to the output key. Speech track numbers are zero-based audio indices
 and apply to every recording. Optional transcription and summarization context
 strings default to empty. Array order determines the sequential processing order.
+
+Set deployment defaults with `transcription.language` (English by default),
+`summarization.model` (gpt-6-luna) and `summarization.instructions`. Optional
+nonempty input strings `language` and `summarization_instructions` override
+their defaults for all recordings in that execution. Instructions replace the
+system prompt. Hosts should control which callers can supply them. Existing
+worker version checks still apply when reprocessing recordings.
+
+Successful executions return `StreamIngestionOutput` containing only
+`stream_id`, `recording_count` and `duration` (sum of recording durations in
+seconds including fractions). Processing failures propagate to the caller.
+
+### Lifecycle events
+
+Subscribe on the supplied `eventBus` or the default bus. Match source
+`glowing-telegram.ingestion` and filter by `detail.state_machine_arn`.
+Version 1 details include `version`, `state_machine_arn`, `execution_arn` and
+`stream_id` (when available for invalid input).
+
+| Detail type | Timing and additional fields |
+| --- | --- |
+| IngestionStarted | After validation, with recording_count |
+| IngestionMediaReady | All videos processed and associated, with recording_count |
+| IngestionCompleted | Successful execution, with recording_count and duration |
+| IngestionFailed | Terminal failure, with status FAILED, TIMED_OUT or ABORTED |
+
+The first two publishes are workflow tasks. Subscribers run independently.
+Terminal notifications use native execution status events and are best effort.
+The reporting Lambda can describe this pipeline's executions if EventBridge
+omits a large input. Handle duplicates and out-of-order delivery using the
+execution ARN and event type. Use the execution result for authoritative status.
 
 ## ServiceLambda
 

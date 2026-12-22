@@ -1,3 +1,4 @@
+import { checkIngestion } from './ingestion';
 import { checkYouTubeUploads } from './youtubeUploadPipeline';
 import { checkYouTubeConnections } from './youtubeConnections';
 import { strict as assert } from 'node:assert';
@@ -82,6 +83,7 @@ const pipeline = new RenderPipeline(renderStack, 'Render', {
   outputBucket: new Bucket(renderStack, 'Output'),
   outputPrefix: 'renders/',
 });
+checkIngestion(new App({ outdir: 'ingestion.out' }));
 checkYouTubeConnections(app);
 checkYouTubeUploads(new App({ outdir: 'uploads.out' }));
 const template = Template.fromStack(stack);
