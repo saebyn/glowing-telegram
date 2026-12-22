@@ -9,9 +9,6 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { createIngestionState } from '../lib/appStack';
-import AudioTranscriberJobConstruct from '../lib/batch/audioTranscriberJob';
-import VideoIngestorConstruct from '../lib/batch/videoIngestorJob';
-import EmbeddingServiceConstruct from '../lib/batch/embeddingServiceJob';
 import RepoStack from '../lib/repoStack';
 import StreamIngestionConstruct from '../lib/streamIngestion';
 import TaskMonitoringConstruct from '../lib/taskMonitoring';
@@ -43,30 +40,12 @@ function synthesizeIngestion(): Template {
   const openaiSecret = secretsmanager.Secret.fromSecretCompleteArn(stack, 'Openai', stack.formatArn({
       service: 'secretsmanager', resource: 'secret', resourceName: 'openai-AbCdEf',
     }));
-  const embedding = new EmbeddingServiceConstruct(stack, 'Embedding', {
-    ingestionState: state, openaiSecret, jobQueue: cpuBatchJobQueue, tagOrDigest: 'test-tag',
-  });
-  const video = new VideoIngestorConstruct(stack, 'Video', {
-    videoArchiveBucket: videoArchive,
-    outputBucket,
-    jobQueue: cpuBatchJobQueue,
-    ingestionState: state,
-    tagOrDigest: 'test-tag',
-  });
-  const audio = new AudioTranscriberJobConstruct(stack, 'Audio', {
-    outputBucket,
-    ingestionState: state,
-    tagOrDigest: 'test-tag',
-  });
-
   new StreamIngestionConstruct(stack, 'Ingestion', {
     ingestionState: state,
     taskMonitoring: new TaskMonitoringConstruct(stack, 'Monitoring', {
       tasksTable: table('Tasks', 'ingestion-tasks'),
     }),
-    audioTranscriberJob: audio.jobDefinition,
-    videoIngesterJob: video.jobDefinition,
-    embeddingServiceJob: embedding.jobDefinition,
+    mediaBucket: outputBucket,
     cpuBatchJobQueue,
     gpuBatchJobQueue: queue('gpu'),
     videoArchive,
@@ -195,6 +174,10 @@ test('GT lists in playback order and waits for the child with only the shared in
   expect(JSON.stringify(parent.grants)).toContain(child.id);
   expect(JSON.stringify(parent.grants)).not.toContain('batch:SubmitJob');
   expect(JSON.stringify(child.grants)).not.toContain('s3:ListBucket');
+  expect(JSON.stringify(child.grants)).not.toContain('cloudfront:');
+  for (const action of ['batch:SubmitJob', 'batch:DescribeJobs', 'batch:TerminateJob', 'events:PutEvents']) {
+    expect(JSON.stringify(child.grants)).toContain(action);
+  }
   const prepare = parent.states['Prepare recordings'].Output;
   expect(prepare.speech_track_number).toBe(1);
   for (const keys of [['only'], ['z', 'a']]) {
@@ -216,6 +199,7 @@ test('processing validates identifiers and destinations before processing and de
     ...input, recordings: [item, { ...item, recording_id: 'b', output_key: 'b' }],
   })).toBe(true);
   for (const override of [
+    { language: '' }, { summarization_instructions: 4 },
     { initial_context: { transcription: 42 } }, { initial_context: 'invalid' },
     { stream_id: '' }, { speech_track_number: -1 }, { speech_track_number: 0.5 },
     { recordings: [] }, { recordings: [{ ...item, input_key: '' }] },
@@ -224,7 +208,13 @@ test('processing validates identifiers and destinations before processing and de
   ]) {
     expect(await evaluate(condition, { ...input, ...override })).toBe(false);
   }
-  const context = states['Initialize processing'].Output.context;
+  const init = states['Initialize processing'].Output;
+  const context = init.context;
+  expect(await evaluate(init.language, input)).toBe('en');
+  expect(await evaluate(init.summarization_instructions, input)).toBeNull();
+  const override = { ...input, language: 'es', summarization_instructions: 'Focus on decisions' };
+  expect(await evaluate(init.language, override)).toBe('es');
+  expect(await evaluate(init.summarization_instructions, override)).toBe('Focus on decisions');
   expect(await evaluate(context.transcription, input)).toBe('');
   expect(await evaluate(context.summarization, { ...input, initial_context: { summarization: 'seed' } })).toBe('seed');
 });
@@ -241,7 +231,18 @@ test('routes workflow persistence through the adapter and preserves worker input
     'speech_track_number.$': "States.Format('{}', $.speech_track_number)",
     'stream_id.$': '$.stream_id',
   });
-  expect(map.Next).toBe('Invalidate CloudFront Distribution');
+  expect(states['Initialize processing'].Next).toBe('IngestionStarted');
+  expect(states.IngestionStarted.Next).toBe('Ingest all videos');
+  for (const event of ['IngestionStarted', 'IngestionMediaReady']) {
+    expect(states[event].Parameters.Entries[0].DetailType).toBe(event);
+    expect(states[event].ResultPath).toBeNull();
+  }
+  expect(states['Loop over Videos'].Default).toBe('Processing result');
+  expect(states['Processing result'].Parameters).toEqual({
+    'stream_id.$': '$.stream_id', 'recording_count.$': '$.count', 'duration.$': '$.iterator.start_time',
+  });
+  expect(JSON.stringify(states)).not.toMatch(/cloudfront/i);
+  expect(map.Next).toBe('IngestionMediaReady');
   expect(states[map.Next].Next).toBe('Loop over Videos');
   expect(states['Loop over Videos'].Choices[0].Next).toBe('Select recording');
   expect(states['Select recording'].Parameters['item.$']).toBe('States.ArrayGetItem($.recordings, $.iterator.index)');
@@ -290,7 +291,7 @@ test('routes workflow persistence through the adapter and preserves worker input
   const audio = states[position.Next];
   expect(audio.Parameters.Parameters).toEqual({
     'input_key.$': '$.recording.audio_key', 'item_key.$': recordingId,
-    language: 'en', 'initial_prompt.$': '$.context.transcription',
+    'language.$': '$.language', 'initial_prompt.$': '$.context.transcription',
   });
   expect(audio.Next).toBe('Summarize Transcription');
   expect(states['Generate Embeddings'].Parameters.Parameters).toEqual({ 'video_key.$': recordingId });
@@ -300,6 +301,7 @@ test('routes workflow persistence through the adapter and preserves worker input
     'input_key.$': recordingId,
     'transcription_context.$': '$.context.transcription',
     'summarization_context.$': '$.context.summarization',
+    'summarization_instructions.$': '$.summarization_instructions',
   });
   expect(task.ResultSelector).toEqual({
     'summarization.$': '$.Payload.summarization_context',
@@ -397,4 +399,20 @@ test('only the state adapter has database access for embedding generation', () =
   const invoke = grants.filter(s => [s.Action].flat().includes('lambda:InvokeFunction'));
   expect(invoke).toHaveLength(1);
   expect([invoke[0].Resource].flat()).toContainEqual({ 'Fn::GetAtt': [state, 'Arn'] });
+});
+
+test('only the GT media-ready subscriber invalidates the playlist', () => {
+  const template = synthesizeIngestion();
+  const { child } = workflows();
+  template.hasResourceProperties('AWS::Events::Rule', {
+    EventPattern: {
+      source: ['glowing-telegram.ingestion'],
+      'detail-type': ['IngestionMediaReady'],
+      detail: { state_machine_arn: [{ Ref: child.id }] },
+    },
+  });
+  const subscriber = template.getResourceId('AWS::Lambda::Function', {
+    Properties: { Environment: { Variables: { DISTRIBUTION_ID: Match.anyValue() } } },
+  });
+  expect(JSON.stringify(statementsFor(template, subscriber))).toContain('cloudfront:CreateInvalidation');
 });

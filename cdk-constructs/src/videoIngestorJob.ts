@@ -6,18 +6,15 @@ import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
-import * as ecr from 'aws-cdk-lib/aws-ecr';
+import type { IngestionImage } from './streamIngestion';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface VideoIngestorConstructProps {
   videoArchiveBucket: s3.IBucket;
   outputBucket: s3.IBucket;
   ingestionState: lambda.IFunction;
 
-  jobQueue: batch.IJobQueue;
-
-  tagOrDigest?: string;
+  image: IngestionImage;
 }
 
 /**
@@ -50,16 +47,9 @@ export default class VideoIngestorConstruct extends Construct {
     props.videoArchiveBucket.grantRead(jobRole);
     props.outputBucket.grantWrite(jobRole);
 
-    const repo = ecr.Repository.fromRepositoryName(
-      this,
-      'VideoIngestorJobRepository',
-      'glowing-telegram/video-ingestor',
-    );
-
     // Create log group for video ingestor batch job
     const logGroup = new logs.LogGroup(this, 'LogGroup', {
-      logGroupName: `${LOG_GROUP_PREFIX}/batch/video-ingestor`,
-      retention: LOG_RETENTION,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -73,7 +63,7 @@ export default class VideoIngestorConstruct extends Construct {
         jobRole,
         executionRole,
         command: ['Ref::recording_id', 'Ref::input_key', 'Ref::output_key', 'Ref::speech_track_number'],
-        image: ecs.ContainerImage.fromEcrRepository(repo, props.tagOrDigest || 'latest'),
+        image: ecs.ContainerImage.fromEcrRepository(props.image.repository, props.image.tagOrDigest),
         environment: {
           INPUT_BUCKET: props.videoArchiveBucket.bucketName,
           OUTPUT_BUCKET: props.outputBucket.bucketName,

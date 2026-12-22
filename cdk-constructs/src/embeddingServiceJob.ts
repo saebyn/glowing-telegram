@@ -6,16 +6,14 @@ import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
-import * as ecr from 'aws-cdk-lib/aws-ecr';
+import type { IngestionImage } from './streamIngestion';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { LOG_GROUP_PREFIX, LOG_RETENTION } from '../util/deploymentDefaults';
 
 interface EmbeddingServiceConstructProps {
   ingestionState: lambda.IFunction;
   openaiSecret: secretsmanager.ISecret;
 
-  jobQueue: batch.IJobQueue;
-  tagOrDigest?: string;
+  image: IngestionImage;
 }
 
 /**
@@ -47,16 +45,9 @@ export default class EmbeddingServiceConstruct extends Construct {
     props.ingestionState.grantInvoke(jobRole);
     props.openaiSecret.grantRead(jobRole);
 
-    const repo = ecr.Repository.fromRepositoryName(
-      this,
-      'EmbeddingServiceJobRepository',
-      'glowing-telegram/embedding-service',
-    );
-
     // Create log group for embedding service batch job
     const logGroup = new logs.LogGroup(this, 'LogGroup', {
-      logGroupName: `${LOG_GROUP_PREFIX}/batch/embedding-service`,
-      retention: LOG_RETENTION,
+      retention: logs.RetentionDays.ONE_WEEK,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -70,7 +61,7 @@ export default class EmbeddingServiceConstruct extends Construct {
         jobRole,
         executionRole,
         command: ['process', 'Ref::video_key'],
-        image: ecs.ContainerImage.fromEcrRepository(repo, props.tagOrDigest || 'latest'),
+        image: ecs.ContainerImage.fromEcrRepository(props.image.repository, props.image.tagOrDigest),
         environment: {
           INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
           OPENAI_SECRET_ARN: props.openaiSecret.secretArn,

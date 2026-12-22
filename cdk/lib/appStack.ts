@@ -9,11 +9,8 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import APIConstruct from './api';
 import UserManagementConstruct from './userManagement';
 import DatastoreConstruct from './datastore';
-import AudioTranscriberJobConstruct from './batch/audioTranscriberJob';
 import StreamIngestion from './streamIngestion';
 import BatchEnvironmentConstruct from './batch/environment';
-import VideoIngestorConstruct from './batch/videoIngestorJob';
-import EmbeddingServiceConstruct from './batch/embeddingServiceJob';
 import TaskMonitoringConstruct from './taskMonitoring';
 import MediaServeConstruct from './mediaServeConstruct';
 import RenderJobConstruct from './batch/renderJob';
@@ -101,31 +98,6 @@ export default class AppStack extends cdk.Stack {
       tagOrDigest,
     });
 
-    const audioTranscriber = new AudioTranscriberJobConstruct(
-      this,
-      'AudioTranscriberJob',
-      {
-        outputBucket: dataStore.outputBucket,
-        ingestionState,
-        tagOrDigest,
-      },
-    );
-
-    const videoIngester = new VideoIngestorConstruct(this, 'VideoIngesterJob', {
-      jobQueue: batchEnvironment.cpuJobQueue,
-      outputBucket: dataStore.outputBucket,
-      ingestionState,
-      videoArchiveBucket: dataStore.videoArchive,
-      tagOrDigest,
-    });
-
-    const embeddingService = new EmbeddingServiceConstruct(this, 'EmbeddingService', {
-      ingestionState,
-      openaiSecret,
-      jobQueue: batchEnvironment.cpuJobQueue,
-      tagOrDigest,
-    });
-
     const mediaServe = new MediaServeConstruct(this, 'MediaServe', {
       mediaOutputBucket: dataStore.outputBucket,
       videoMetadataTable: dataStore.videoMetadataTable,
@@ -140,9 +112,7 @@ export default class AppStack extends cdk.Stack {
 
     const streamIngestion = new StreamIngestion(this, 'StreamIngestion', {
       ingestionState,
-      audioTranscriberJob: audioTranscriber.jobDefinition,
-      videoIngesterJob: videoIngester.jobDefinition,
-      embeddingServiceJob: embeddingService.jobDefinition,
+      mediaBucket: dataStore.outputBucket,
       cpuBatchJobQueue: batchEnvironment.cpuJobQueue,
       gpuBatchJobQueue: batchEnvironment.gpuJobQueue,
       videoArchive: dataStore.videoArchive,

@@ -183,7 +183,10 @@ async fn serve_transcription_and_secret(server: &TcpListener) {
     .await;
 }
 
-async fn receive_completion(server: &TcpListener) -> TcpStream {
+async fn receive_completion(
+    server: &TcpListener,
+    instructions: &str,
+) -> TcpStream {
     let (socket, headers, body) = receive(server).await;
     assert!(headers.starts_with("post /chat/completions "));
     assert!(headers.contains("authorization: bearer test-openai-key"));
@@ -191,7 +194,7 @@ async fn receive_completion(server: &TcpListener) -> TcpStream {
     assert_eq!(body["reasoning_effort"], "none");
     assert_eq!(
         body["messages"][0],
-        json!({"role": "system", "content": "configured system instructions"})
+        json!({"role": "system", "content": instructions})
     );
     assert_eq!(body["messages"][1]["role"], "user");
     let input: Value =
@@ -222,7 +225,8 @@ async fn preserves_openai_and_step_functions_contracts_and_waits_for_save() {
     let (acknowledge, acknowledgement) = oneshot::channel();
     let receiver = tokio::spawn(async move {
         serve_transcription_and_secret(&server).await;
-        let mut socket = receive_completion(&server).await;
+        let mut socket =
+            receive_completion(&server, "override instructions").await;
         reply(
             &mut socket,
             "200 OK",
@@ -251,7 +255,10 @@ async fn preserves_openai_and_step_functions_contracts_and_waits_for_save() {
         .await;
     });
     let worker = tokio::spawn(async move {
-        summarize(&app_context, request(), |key| openai_client(&endpoint, key))
+        let mut input = request();
+        input.summarization_instructions =
+            Some("override instructions".into());
+        summarize(&app_context, input, |key| openai_client(&endpoint, key))
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), save_received)
@@ -280,7 +287,9 @@ async fn failed_persistence_fails_the_worker_with_the_existing_diagnostic() {
     let endpoint = format!("http://{}", server.local_addr().unwrap());
     let receiver = tokio::spawn(async move {
         serve_transcription_and_secret(&server).await;
-        let mut socket = receive_completion(&server).await;
+        let mut socket =
+            receive_completion(&server, "configured system instructions")
+                .await;
         reply(
             &mut socket,
             "200 OK",
@@ -363,7 +372,9 @@ async fn openai_rate_limits_and_invalid_summaries_never_reach_persistence() {
         let endpoint = format!("http://{}", server.local_addr().unwrap());
         let receiver = tokio::spawn(async move {
             serve_transcription_and_secret(&server).await;
-            let mut socket = receive_completion(&server).await;
+            let mut socket =
+                receive_completion(&server, "configured system instructions")
+                    .await;
             reply(&mut socket, status, "", &body).await;
         });
         let error = summarize(&context(&endpoint).await, request(), |key| {
