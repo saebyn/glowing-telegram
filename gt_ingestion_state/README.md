@@ -12,6 +12,7 @@ The interface supports these operations:
 
 | Operation | Request fields | Successful response fields |
 | --- | --- | --- |
+| `get_recording_playlists` | `recording_ids` | `playlists`, one `{recording_id, playlist_key}` per recording in any order. Required for static stream playlists. |
 | `get_stream_ingestion_source` | `stream_id` | `source.prefix` |
 | `set_recording_count` | `stream_id`, `count` | No additional fields |
 | `associate_recording` | `stream_id`, `recording_id` | No additional fields |

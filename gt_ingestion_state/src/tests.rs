@@ -583,3 +583,17 @@ fn typescript_wire_shapes_match_serde() {
         json!({"silence": [], "duration": null})
     );
 }
+
+#[tokio::test]
+async fn playlist_lookup_uses_one_tagged_request() {
+    let (client, server) = mock_lambda(200, "", r#"{"operation":"get_recording_playlists","playlists":[{"recording_id":"b","playlist_key":"b/index.m3u8"},{"recording_id":"a","playlist_key":"a/index.m3u8"}]}"#).await;
+    let results = client
+        .get_recording_playlists(&["a".into(), "b".into()])
+        .await
+        .unwrap();
+    assert_eq!(results[0].playlist_key, "b/index.m3u8");
+    assert_eq!(
+        server.await.unwrap().body,
+        json!({"operation":"get_recording_playlists","recording_ids":["a","b"]})
+    );
+}

@@ -173,6 +173,11 @@ FROM runtime_base AS ingestion_state
 COPY --from=rust_builder /app/target/release/ingestion_state /bootstrap
 ENTRYPOINT ["/bootstrap"]
 
+# generate_stream_playlist
+FROM runtime_base AS generate_stream_playlist
+COPY --from=rust_builder /app/target/release/generate_stream_playlist /bootstrap
+ENTRYPOINT ["/bootstrap"]
+
 # summarize_transcription
 FROM runtime_base AS summarize_transcription
 COPY --from=rust_builder /app/target/release/summarize_transcription /bootstrap

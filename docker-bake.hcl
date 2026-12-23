@@ -17,6 +17,7 @@ group "all" {
     "render_job_status_handler",
     "render_pipeline_start",
     "render_pipeline_reporter",
+    "generate_stream_playlist",
     "summarize_transcription",
     "twitch_lambda",
     "upload_video",
@@ -44,6 +45,7 @@ group "batch1" {
     "render_job_status_handler",
     "render_pipeline_start",
     "render_pipeline_reporter",
+    "generate_stream_playlist",
     "summarize_transcription",
     "twitch_lambda",
     "upload_video",
@@ -164,6 +166,13 @@ target "render_pipeline_reporter" {
   context = "."
   target = "render_pipeline_reporter"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/render-pipeline-reporter:latest"]
+}
+
+target "generate_stream_playlist" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "generate_stream_playlist"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/generate-stream-playlist-lambda:latest"]
 }
 
 target "summarize_transcription" {

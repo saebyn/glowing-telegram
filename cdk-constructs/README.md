@@ -127,6 +127,26 @@ derived media. Source keys, recording IDs and the state protocol stay the same.
 Switching layouts refreshes those four outputs on the next ingestion and
 leaves old objects in place. Use the keys reported by the worker for playback.
 
+### Optional stream HLS playlist
+
+To publish a single VOD playlist for a stream, set `includeStreamPlaylist: true`
+in `ingestionImagesFromRelease` or supply `images.generateStreamPlaylist`
+directly. This provisions a dedicated Lambda with permission to invoke the
+state function and read and write `*.m3u8` objects in the media bucket.
+
+For each execution that needs a playlist, include a destination in the input,
+for example `stream_playlist_key: 'accounts/a/streams/s/index.m3u8'`. Choose
+a key distinct from the recording playlists. Omitting the key skips generation.
+Providing a key without configuring the image fails input validation.
+
+After video processing, the Lambda calls `get_recording_playlists` once with
+the recording IDs. The host must return a playlist key for each ID. The
+Lambda reads the video ingestor's MPEG-TS VOD manifests in playback order
+from the input, rewrites relative segment paths and inserts discontinuities
+between recordings. It writes the combined manifest only after all inputs
+succeed. Segments stay in place and playlist contents stay outside workflow
+state. A lookup, parsing or write failure prevents `IngestionMediaReady`.
+
 ### Lifecycle events
 
 Subscribe on the supplied `eventBus` or the default bus. Match source
@@ -137,7 +157,7 @@ Version 1 details include `version`, `state_machine_arn`, `execution_arn` and
 | Detail type | Timing and additional fields |
 | --- | --- |
 | IngestionStarted | After validation, with recording_count |
-| IngestionMediaReady | All videos processed and associated, with recording_count |
+| IngestionMediaReady | All videos processed and associated and any requested playlist published, with recording_count |
 | IngestionCompleted | Successful execution, with recording_count and duration |
 | IngestionFailed | Terminal failure, with status FAILED, TIMED_OUT or ABORTED |
 

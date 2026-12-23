@@ -734,3 +734,60 @@ async fn workflow_fails_on_incomplete_inputs_or_failed_write() {
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn playlist_batch_retries_unprocessed_keys_and_projects_only_locations()
+{
+    let (ctx, server) = mock_responses(vec![
+        ("200 OK", json!({
+            "Responses":{"recording-metadata":[{"key":{"S":"b"},"hls_playlist":{"S":"b/index.m3u8"}}]},
+            "UnprocessedKeys":{"recording-metadata":{"Keys":[{"key":{"S":"a"}}],"ConsistentRead":true}}
+        })),
+        ("200 OK", json!({"Responses":{"recording-metadata":[{"key":{"S":"a"},"hls_playlist":{"S":"a/index.m3u8"}}]}}))
+    ]).await;
+    let result = handler(
+        &ctx,
+        event(Request::GetRecordingPlaylists {
+            recording_ids: vec!["a".into(), "b".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        json!(result)["playlists"],
+        json!([
+            {"recording_id":"b","playlist_key":"b/index.m3u8"},
+            {"recording_id":"a","playlist_key":"a/index.m3u8"}
+        ])
+    );
+    let requests = server.await.unwrap();
+    let first = &requests[0].body["RequestItems"]["recording-metadata"];
+    assert_eq!(first["ProjectionExpression"], "#key, hls_playlist");
+    assert_eq!(first["ConsistentRead"], true);
+    assert_eq!(
+        requests[1].body["RequestItems"]["recording-metadata"]["Keys"],
+        json!([{"key":{"S":"a"}}])
+    );
+}
+
+#[tokio::test]
+async fn playlist_batch_fails_if_any_location_is_missing() {
+    for items in [json!([]), json!([{"key":{"S":"a"}}])] {
+        let (ctx, server) = mock_dynamodb(
+            "200 OK",
+            json!({"Responses":{"recording-metadata":items}}),
+        )
+        .await;
+        assert!(
+            handler(
+                &ctx,
+                event(Request::GetRecordingPlaylists {
+                    recording_ids: vec!["a".into()]
+                })
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+    }
+}

@@ -4,6 +4,7 @@ members = [
   "gt_ffmpeg",
   "video_ingestor",
   "audio_transcriber",
+  "generate_stream_playlist",
   "summarize_transcription",
   "gt_ingestion_state",
   "ingestion_state",
