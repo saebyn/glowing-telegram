@@ -41,6 +41,33 @@ compatible images. The state function implements the ingestion state protocol,
 including associate_recording, get_recording_ingestion_info and
 set_recording_start_time, plus worker persistence operations.
 
+### Ingestion state Lambda types
+
+Import the generated wire types from the type-only subpath. The host can
+implement its adapter without loading the CDK at runtime or installing Rust.
+
+```ts
+import type {
+  IngestionStateRequest, IngestionStateResponse, Transcription,
+} from '@saebyn/glowing-telegram-cdk-constructs/ingestion-state';
+
+type ReadTranscript = Extract<IngestionStateRequest, { operation: 'get_transcription' }>;
+
+async function getTranscript(
+  request: ReadTranscript,
+  load: (id: string) => Promise<Transcription>,
+): Promise<IngestionStateResponse> {
+  return { operation: request.operation, transcription: await load(request.recording_id) };
+}
+```
+
+Both unions narrow on `operation`. The definitions describe serialized JSON
+and provide compile-time checking only. Omitted video and embedding results
+preserve existing data. Other optional Rust values serialize as explicit
+`null`. Counts use JSON numbers and must fit JavaScript's safe integer range.
+Use TypeScript module resolution that supports package exports (Node16,
+NodeNext or Bundler).
+
 ### Execution contract
 
 The package exports the processing workflow input types. The host discovers

@@ -20,6 +20,7 @@ mod workflow;
 pub use workflow::*;
 
 /// One transcription segment, with timestamps in seconds in the recording.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TranscriptionSegment {
     pub start: f64,
@@ -33,6 +34,7 @@ pub struct TranscriptionSegment {
 }
 
 /// Complete transcription shared by the producer and consumers.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Transcription {
     pub text: String,
@@ -41,6 +43,7 @@ pub struct Transcription {
 }
 
 /// A silence interval in seconds.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Silence {
     pub start: Option<f64>,
@@ -48,6 +51,7 @@ pub struct Silence {
 }
 
 /// Optional timing data used to select audio for transcription.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TranscriptionMetadata {
     pub silence: Vec<Silence>,
@@ -55,6 +59,7 @@ pub struct TranscriptionMetadata {
 }
 
 /// A highlighted range or a range needing attention in the summary.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SummaryHighlight {
     pub timestamp_start: f64,
@@ -64,6 +69,7 @@ pub struct SummaryHighlight {
 }
 
 /// A possible transcription error identified during summarization.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SummaryTranscriptionError {
     pub timestamp_start: f64,
@@ -72,6 +78,7 @@ pub struct SummaryTranscriptionError {
 }
 
 /// The complete structured result produced by transcription summarization.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct SummarizationOutput {
     pub summary_context: String,
@@ -87,8 +94,10 @@ pub struct SummarizationOutput {
 ///
 /// Add further operations as new workers adopt the interface. The recording
 /// identifier does not prescribe a database key or any other storage model.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
+#[cfg_attr(feature = "typescript", ts(rename = "IngestionStateRequest"))]
 pub enum Request {
     GetStreamIngestionSource {
         stream_id: String,
@@ -142,8 +151,10 @@ pub enum Request {
 ///
 /// Save operations acknowledge completed persistence. A handler must return an
 /// error through its Lambda runtime if the write has not succeeded.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
+#[cfg_attr(feature = "typescript", ts(rename = "IngestionStateResponse"))]
 pub enum Response {
     GetStreamIngestionSource { source: StreamIngestionSource },
     SetRecordingCount {},
@@ -189,6 +200,7 @@ impl Response {
 }
 
 /// The diagnostic returned by a failed direct-invocation Lambda handler.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FunctionDiagnostic {

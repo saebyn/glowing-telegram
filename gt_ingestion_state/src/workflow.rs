@@ -1,11 +1,13 @@
 use super::{Client, Error, Request, Response};
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StreamIngestionSource {
     pub prefix: String,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RecordingIngestionInfo {
     pub audio_key: String,

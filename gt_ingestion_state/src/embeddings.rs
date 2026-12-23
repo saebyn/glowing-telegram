@@ -2,12 +2,14 @@ use super::{Client, Error, Request, Response, SummarizationOutput};
 use serde::{Deserialize, Serialize};
 
 /// The exact source texts of existing vectors, if any.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EmbeddedContent {
     pub transcription: Option<String>,
     pub summary: Option<String>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum EmbeddingSummary {
@@ -19,6 +21,7 @@ pub enum EmbeddingSummary {
     },
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct EmbeddingInput {
     pub transcription_text: String,
@@ -26,6 +29,7 @@ pub struct EmbeddingInput {
     pub existing: EmbeddedContent,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Embedding {
     pub content: String,
@@ -33,7 +37,9 @@ pub struct Embedding {
 }
 
 /// Omitted results leave the corresponding embeddings untouched.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "typescript", ts(optional_fields))]
 pub struct EmbeddingResults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcription: Option<Embedding>,

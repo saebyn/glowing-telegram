@@ -546,3 +546,40 @@ async fn workflow_client_matches_the_step_functions_protocol() {
         json!({"operation":"set_recording_start_time","recording_id":"r","start_time":7.25})
     );
 }
+
+#[test]
+fn typescript_wire_shapes_match_serde() {
+    let results = VideoIngestionResults {
+        metadata: Some(Versioned {
+            version: "v1".into(),
+            value: SourceMetadata {
+                probe: json!({"streams": [{"width": 1920}]}),
+                video_frame_count: 60,
+            },
+        }),
+        silence: Some(Versioned {
+            version: "v2".into(),
+            value: vec![DetectedSilence {
+                start: Duration::from_nanos(1),
+                end: Duration::from_secs(1),
+            }],
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        json!(results),
+        json!({
+            "metadata": {"version":"v1", "value":{
+                "probe":{"streams":[{"width":1920}]}, "video_frame_count":60
+            }},
+            "silence": {"version":"v2", "value":[{
+                "start":{"secs":0,"nanos":1}, "end":{"secs":1,"nanos":0}
+            }]}
+        })
+    );
+    assert_eq!(json!(EmbeddingResults::default()), json!({}));
+    assert_eq!(
+        json!(TranscriptionMetadata::default()),
+        json!({"silence": [], "duration": null})
+    );
+}

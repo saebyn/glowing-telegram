@@ -116,3 +116,18 @@ using host-provided bucket configuration and permissions.
 Future operations can add request and response variants as workers adopt the
 interface. They do not require changing the client transport or prescribing a
 host's persistence model.
+
+## TypeScript bindings
+
+The Rust request, response and diagnostic types are the source of truth.
+After changing the protocol, regenerate the committed bindings from the
+workspace root and test the packed npm consumer.
+
+```sh
+cargo run --locked -p gt_ingestion_state --features typescript --example export_typescript
+(cd cdk-constructs && npm ci && npm test)
+```
+
+The optional `typescript` feature enables ts-rs for generation. Normal worker
+builds do not depend on ts-rs. The Rust workflow checks that regeneration leaves
+`cdk-constructs/src/generated/ingestion-state/index.ts` unchanged.

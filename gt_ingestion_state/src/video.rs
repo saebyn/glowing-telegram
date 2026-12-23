@@ -12,12 +12,14 @@ pub const STEP_PEAKS: &str = "peaks";
 /// Stored processing versions keyed by step. Missing steps need processing.
 pub type IngestionVersions = HashMap<String, String>;
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Versioned<T> {
     pub version: String,
     pub value: T,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SourceMetadata {
     /// Normalized ffprobe document, including format and stream information.
@@ -25,12 +27,22 @@ pub struct SourceMetadata {
     pub video_frame_count: u64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DetectedSilence {
+    #[cfg_attr(
+        feature = "typescript",
+        ts(type = "{ secs: number; nanos: number }")
+    )]
     pub start: Duration,
+    #[cfg_attr(
+        feature = "typescript",
+        ts(type = "{ secs: number; nanos: number }")
+    )]
     pub end: Duration,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct HlsSegment {
     pub path: String,
@@ -38,6 +50,7 @@ pub struct HlsSegment {
     pub duration: f64,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct HlsUpload {
     pub playlist_key: String,
@@ -46,7 +59,9 @@ pub struct HlsUpload {
 
 /// Save only completed steps. Omitted results preserve both output and version.
 /// Audio, keyframes and peaks contain object keys in the output bucket.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "typescript", ts(optional_fields))]
 pub struct VideoIngestionResults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Versioned<SourceMetadata>>,
