@@ -6,7 +6,7 @@ import type * as lambda from 'aws-cdk-lib/aws-lambda';
 import type * as s3 from 'aws-cdk-lib/aws-s3';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
-import type { IngestionImage } from './streamIngestion';
+import type { IngestionImage, StreamIngestionPipelineProps } from './streamIngestion';
 import * as logs from 'aws-cdk-lib/aws-logs';
 
 interface VideoIngestorConstructProps {
@@ -15,6 +15,7 @@ interface VideoIngestorConstructProps {
   ingestionState: lambda.IFunction;
 
   image: IngestionImage;
+  outputLayout?: StreamIngestionPipelineProps['outputLayout'];
 }
 
 /**
@@ -67,6 +68,7 @@ export default class VideoIngestorConstruct extends Construct {
         environment: {
           INPUT_BUCKET: props.videoArchiveBucket.bucketName,
           OUTPUT_BUCKET: props.outputBucket.bucketName,
+          ...(props.outputLayout && { OUTPUT_LAYOUT: props.outputLayout }),
           KEYFRAMES_PREFIX: 'keyframes',
           TRANSCODE_PREFIX: 'transcode',
           AUDIO_PREFIX: 'audio',

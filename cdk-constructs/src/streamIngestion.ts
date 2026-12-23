@@ -20,7 +20,7 @@ export interface IngestionRecording {
   /** Stable host identifier used by the ingestion state adapter. */
   recording_id: string;
   input_key: string;
-  /** Base key under the audio, keyframes, peaks and transcode prefixes. */
+  /** Host-chosen base key, relative to the media bucket. See outputLayout. */
   output_key: string;
 }
 
@@ -80,6 +80,8 @@ export interface StreamIngestionPipelineProps {
   readonly ingestionState: lambda.IFunction;
   readonly originalsBucket: s3.IBucket;
   readonly mediaBucket: s3.IBucket;
+  /** Place media categories before (default) or after each recording's output_key. */
+  readonly outputLayout?: 'media-first' | 'recording-first';
   readonly cpuJobQueue: batch.IJobQueue;
   readonly gpuJobQueue: batch.IJobQueue;
   readonly openaiSecret: secretsmanager.ISecret;
@@ -110,7 +112,7 @@ export class StreamIngestionPipeline extends Construct {
     }).jobDefinition;
     this.videoIngesterJob = new VideoIngestorJob(this, 'Video', {
       ingestionState, outputBucket: mediaBucket, videoArchiveBucket: props.originalsBucket,
-      image: images.videoIngestor,
+      image: images.videoIngestor, outputLayout: props.outputLayout,
     }).jobDefinition;
     this.embeddingServiceJob = new EmbeddingServiceJob(this, 'Embeddings', {
       ingestionState, openaiSecret, image: images.embeddingService,

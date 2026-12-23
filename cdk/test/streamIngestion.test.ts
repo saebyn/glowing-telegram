@@ -366,6 +366,7 @@ test.each(['audio-transcription', 'video-ingestor'])('%s invokes the shared stat
   }
   expect(JSON.stringify(grants)).toContain('s3:GetObject');
   if (image === 'video-ingestor') {
+    expect(container.Environment).not.toContainEqual(expect.objectContaining({ Name: 'OUTPUT_LAYOUT' }));
     expect(container.Command).toEqual(['Ref::recording_id', 'Ref::input_key', 'Ref::output_key', 'Ref::speech_track_number']);
     expect(JSON.stringify(grants)).toContain('s3:PutObject');
     expect(JSON.stringify(grants)).toContain('video-archive');
