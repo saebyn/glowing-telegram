@@ -27,6 +27,8 @@ struct Config {
     input_bucket: String,
 
     output_bucket: String,
+    #[serde(default)]
+    output_layout: OutputLayout,
     keyframes_prefix: String,
     audio_prefix: String,
     peaks_prefix: String,
@@ -38,6 +40,39 @@ struct Config {
     noise_tolerance: f64,
     // Minimum detected noise duration
     silence_duration: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum OutputLayout {
+    #[default]
+    MediaFirst,
+    RecordingFirst,
+}
+
+struct OutputKeys {
+    audio: String,
+    keyframes: String,
+    transcode: String,
+    peaks: String,
+}
+
+impl Config {
+    fn output_keys(&self, base: &str, hls_version: &str) -> OutputKeys {
+        let path = |category: &str| match self.output_layout {
+            OutputLayout::MediaFirst => format!("{category}/{base}"),
+            OutputLayout::RecordingFirst => format!("{base}/{category}"),
+        };
+        OutputKeys {
+            audio: path(&self.audio_prefix),
+            keyframes: path(&self.keyframes_prefix),
+            transcode: format!(
+                "{}/{hls_version}",
+                path(&self.transcode_prefix)
+            ),
+            peaks: format!("{}.json", path(&self.peaks_prefix)),
+        }
+    }
 }
 
 fn load_config() -> Result<Config, figment::Error> {
@@ -73,7 +108,10 @@ async fn main() {
         input_key,
         output_key,
         speech_track_number,
+        config.output_layout,
     );
+    let keys =
+        config.output_keys(output_key, &current_versions[STEP_TRANSCODE_HLS]);
     let state = Client::new(
         aws_sdk_lambda::Client::new(&aws_config),
         config.ingestion_state_function_arn,
@@ -152,12 +190,11 @@ async fn main() {
     let audio_handle = if plan.should_run_audio_upload {
         Some(upload_audio_to_s3(
             &aws_config,
-            config.audio_prefix.clone(),
+            keys.audio,
             audio_temp_file_path
                 .clone()
                 .expect("audio temp file path missing"),
             config.output_bucket.clone(),
-            output_key.clone(),
         ))
     } else {
         None
@@ -166,10 +203,9 @@ async fn main() {
     let keyframes_handle = if plan.should_run_keyframes {
         Some(do_keyframes_extraction_task(
             &aws_config,
-            config.keyframes_prefix.clone(),
+            keys.keyframes,
             input_video_file_path.clone(),
             config.output_bucket.clone(),
-            output_key.clone(),
         ))
     } else {
         None
@@ -206,11 +242,9 @@ async fn main() {
             .video_frame_count;
         Some(do_transcode_task(
             &aws_config,
-            config.transcode_prefix.clone(),
+            keys.transcode,
             input_video_file_path.clone(),
             config.output_bucket.clone(),
-            output_key.clone(),
-            current_versions[STEP_TRANSCODE_HLS].clone(),
             source_video_frame_count,
         ))
     } else {
@@ -220,12 +254,11 @@ async fn main() {
     let peaks_handle = if plan.should_run_peaks {
         Some(do_audio_peaks_task(
             &aws_config,
-            config.peaks_prefix.clone(),
+            keys.peaks,
             audio_temp_file_path
                 .clone()
                 .expect("audio temp file path missing"),
             config.output_bucket.clone(),
-            output_key.clone(),
         ))
     } else {
         None
@@ -407,6 +440,7 @@ fn recording_versions(
     input: &str,
     output: &str,
     track: u32,
+    layout: OutputLayout,
 ) -> HashMap<String, String> {
     use sha2::{Digest, Sha256};
     let mut versions = current_step_versions();
@@ -418,6 +452,10 @@ fn recording_versions(
                 | STEP_TRANSCODE_HLS
                 | STEP_PEAKS
         );
+        // Keep the original fingerprint byte-for-byte for existing hosts.
+        if uses_output && layout == OutputLayout::RecordingFirst {
+            version.push_str("-recording-first");
+        }
         let uses_track = matches!(
             step.as_str(),
             STEP_AUDIO_UPLOAD | STEP_SILENCE | STEP_PEAKS
@@ -461,16 +499,13 @@ fn build_ingestion_version_plan(
 /// Upload the already-extracted WAV file to S3 and return the S3 key.
 fn upload_audio_to_s3(
     aws_config: &SdkConfig,
-    audio_prefix: String,
+    output_key: String,
     audio_temp_file_path: String,
     output_bucket: String,
-    output_base: String,
 ) -> tokio::task::JoinHandle<String> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
     tokio::spawn(async move {
-        let output_key = format!("{audio_prefix}/{output_base}");
-
         s3_client
             .put_object()
             .bucket(output_bucket)
@@ -510,7 +545,6 @@ fn do_keyframes_extraction_task(
     keyframes_prefix: String,
     temp_file_path: String,
     output_bucket: String,
-    output_base: String,
 ) -> tokio::task::JoinHandle<Vec<String>> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
     tokio::spawn(async move {
@@ -534,9 +568,8 @@ fn do_keyframes_extraction_task(
                 .expect("failed to convert keyframe filename to string")
                 .to_string();
 
-            let keyframe_key = format!(
-                "{keyframes_prefix}/{output_base}/{keyframe_basename}"
-            );
+            let keyframe_key =
+                format!("{keyframes_prefix}/{keyframe_basename}");
 
             tracing::info!(
                 "Uploading keyframe: {} to {}",
@@ -598,11 +631,9 @@ fn do_silence_detection_task(
 
 fn do_transcode_task(
     aws_config: &SdkConfig,
-    transcode_prefix: String,
+    output_prefix: String,
     input_video_file_path: String,
     output_bucket: String,
-    output_base: String,
-    version: String,
     source_video_frame_count: u64,
 ) -> tokio::task::JoinHandle<HlsUpload> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
@@ -629,8 +660,6 @@ fn do_transcode_task(
 
         // A new step version publishes at new URLs so cached segments cannot
         // be mixed with the output of an earlier transcode version.
-        let output_prefix =
-            format!("{transcode_prefix}/{output_base}/{version}");
         let mut transcode_keys = Vec::new();
 
         // Upload every segment before publishing a playlist that references it.
@@ -699,10 +728,9 @@ fn do_transcode_task(
 /// upload to S3, and return the S3 key.
 fn do_audio_peaks_task(
     aws_config: &SdkConfig,
-    peaks_prefix: String,
+    output_key: String,
     audio_temp_file_path: String,
     output_bucket: String,
-    output_base: String,
 ) -> tokio::task::JoinHandle<String> {
     let s3_client = aws_sdk_s3::Client::new(aws_config);
 
@@ -719,8 +747,6 @@ fn do_audio_peaks_task(
 
         let json_bytes =
             serde_json::to_vec(&json).expect("failed to serialize peaks");
-
-        let output_key = format!("{peaks_prefix}/{output_base}.json");
 
         tracing::info!("Uploading audio peaks to {}", output_key);
 
@@ -742,12 +768,68 @@ fn do_audio_peaks_task(
 mod tests {
     use super::*;
 
+    fn config(layout: Option<&str>) -> Config {
+        let mut values = serde_json::json!({
+            "input_bucket": "in", "output_bucket": "out",
+            "audio_prefix": "audio", "peaks_prefix": "peaks",
+            "keyframes_prefix": "keyframes", "transcode_prefix": "transcode",
+            "ingestion_state_function_arn": "state",
+            "noise_tolerance": 0.004, "silence_duration": 30.0,
+        });
+        if let Some(layout) = layout {
+            values["output_layout"] = layout.into();
+        }
+        Figment::from(figment::providers::Serialized::defaults(values))
+            .extract()
+            .unwrap()
+    }
+
+    #[test]
+    fn default_layout_preserves_archive_keys() {
+        let keys = config(None).output_keys("archive/a.mkv", "v1");
+        assert_eq!(keys.audio, "audio/archive/a.mkv");
+        assert_eq!(keys.peaks, "peaks/archive/a.mkv.json");
+        assert_eq!(keys.keyframes, "keyframes/archive/a.mkv");
+        assert_eq!(keys.transcode, "transcode/archive/a.mkv/v1");
+    }
+
+    #[test]
+    fn recording_layout_groups_every_artifact_under_the_host_key() {
+        let keys = config(Some("recording-first")).output_keys("a/b/r1", "v2");
+        assert_eq!(keys.audio, "a/b/r1/audio");
+        assert_eq!(keys.peaks, "a/b/r1/peaks.json");
+        assert_eq!(keys.keyframes, "a/b/r1/keyframes");
+        assert_eq!(keys.transcode, "a/b/r1/transcode/v2");
+    }
+
+    #[test]
+    fn switching_layout_invalidates_only_artifact_versions() {
+        for output in ["id", "nested/r"] {
+            let versions =
+                |layout| recording_versions("id", "id", output, 1, layout);
+            let old = versions(OutputLayout::MediaFirst);
+            let new = versions(OutputLayout::RecordingFirst);
+            for step in [
+                STEP_AUDIO_UPLOAD,
+                STEP_KEYFRAMES,
+                STEP_TRANSCODE_HLS,
+                STEP_PEAKS,
+            ] {
+                assert_ne!(old[step], new[step]);
+            }
+            assert_eq!(old[STEP_SILENCE], new[STEP_SILENCE]);
+            assert_eq!(old[STEP_METADATA], new[STEP_METADATA]);
+        }
+    }
+
     #[test]
     fn legacy_gt_versions_remain_current_and_track_changes_only_refresh_speech()
      {
-        let gt = recording_versions("r", "r", "r", 1);
+        let gt =
+            recording_versions("r", "r", "r", 1, OutputLayout::MediaFirst);
         assert_eq!(gt, current_step_versions());
-        let changed = recording_versions("r", "r", "r", 0);
+        let changed =
+            recording_versions("r", "r", "r", 0, OutputLayout::MediaFirst);
         let plan = build_ingestion_version_plan(&gt, &changed);
         assert!(
             plan.should_run_audio_upload
@@ -764,8 +846,20 @@ mod tests {
     #[test]
     fn changing_output_refreshes_artifacts_and_changing_source_refreshes_everything()
      {
-        let original = recording_versions("id", "input", "out", 2);
-        let moved = recording_versions("id", "input", "elsewhere", 2);
+        let original = recording_versions(
+            "id",
+            "input",
+            "out",
+            2,
+            OutputLayout::MediaFirst,
+        );
+        let moved = recording_versions(
+            "id",
+            "input",
+            "elsewhere",
+            2,
+            OutputLayout::MediaFirst,
+        );
         assert_eq!(original[STEP_METADATA], moved[STEP_METADATA]);
         assert_eq!(original[STEP_SILENCE], moved[STEP_SILENCE]);
         for step in [
@@ -776,7 +870,13 @@ mod tests {
         ] {
             assert_ne!(original[step], moved[step]);
         }
-        let replaced = recording_versions("id", "new", "out", 2);
+        let replaced = recording_versions(
+            "id",
+            "new",
+            "out",
+            2,
+            OutputLayout::MediaFirst,
+        );
         for (step, version) in original {
             assert_ne!(version, replaced[&step]);
         }

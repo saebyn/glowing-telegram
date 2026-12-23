@@ -89,8 +89,8 @@ const input: StreamIngestionInput = {
 
 Supply at least one recording. Each recording ID and each output key must be
 unique within the request. Use stable host IDs for state operations and keys
-relative to the configured input and output buckets. The worker adds media
-prefixes to the output key. Speech track numbers are zero-based audio indices
+relative to the configured originals and media buckets.
+Speech track numbers are zero-based audio indices
 and apply to every recording. Optional transcription and summarization context
 strings default to empty. Array order determines the sequential processing order.
 
@@ -104,6 +104,28 @@ worker version checks still apply when reprocessing recordings.
 Successful executions return `StreamIngestionOutput` containing only
 `stream_id`, `recording_count` and `duration` (sum of recording durations in
 seconds including fractions). Processing failures propagate to the caller.
+
+### Media object layout
+
+Set `outputLayout: 'recording-first'` on `StreamIngestionPipeline` to group
+all generated objects under each recording's existing `output_key`. Use a
+video ingestor image supporting `OUTPUT_LAYOUT` when opting in. Older images
+ignore this setting. The default is `'media-first'`.
+
+For example, a host can supply `output_key: 'accounts/a/streams/s/recordings/r'`.
+In the table, `<base>` stands for that entire key, without a trailing slash.
+
+| Artifact | Media-first (default) | Recording-first |
+| --- | --- | --- |
+| Audio | `audio/<base>` | `<base>/audio` |
+| Waveform | `peaks/<base>.json` | `<base>/peaks.json` |
+| Keyframes | `keyframes/<base>/<file>` | `<base>/keyframes/<file>` |
+| HLS playlist and segments | `transcode/<base>/<version>/<file>` | `<base>/transcode/<version>/<file>` |
+
+The host chooses the namespace and controls access. The layout affects only
+derived media. Source keys, recording IDs and the state protocol stay the same.
+Switching layouts refreshes those four outputs on the next ingestion and
+leaves old objects in place. Use the keys reported by the worker for playback.
 
 ### Lifecycle events
 

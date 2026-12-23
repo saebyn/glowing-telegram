@@ -25,6 +25,7 @@ export function checkIngestion(app: App) {
   const first = new StreamIngestionPipeline(stack, 'First', props);
   const second = new StreamIngestionPipeline(stack, 'Second', {
     ...props,
+    outputLayout: 'recording-first',
     images: {
       ...props.images,
       videoIngestor: { ...props.images.videoIngestor, tagOrDigest: 'v2' },
@@ -45,10 +46,16 @@ export function checkIngestion(app: App) {
     EventPattern: { source: ['aws.states'], detail: { status: ['SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED'] } },
   });
   const jobs = Object.values(template.findResources('AWS::Batch::JobDefinition'));
+  const withLayout = jobs.filter(job => job.Properties.ContainerProperties.Environment
+    .some((entry: { Name: string }) => entry.Name === 'OUTPUT_LAYOUT'));
+  assert.equal(withLayout.length, 1);
+  const video = withLayout[0].Properties.ContainerProperties;
+  assert.match(JSON.stringify(video.Image), /video-ingestor:v2/);
+  assert.ok(video.Environment.some((entry: { Name: string; Value: string }) =>
+    entry.Name === 'OUTPUT_LAYOUT' && entry.Value === 'recording-first'));
   const audio = jobs.filter(job => JSON.stringify(job).includes('audio-transcription:v1'));
   assert.equal(audio.length, 2);
   for (const job of audio) assert.equal(job.Properties.RetryStrategy.Attempts, 2);
   const text = JSON.stringify(template.toJSON());
-  assert.match(text, /video-ingestor:v2/);
   assert.doesNotMatch(text, /cloudfront:|dynamodb:|20-minute/i);
 }
