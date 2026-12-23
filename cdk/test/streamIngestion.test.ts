@@ -1,5 +1,5 @@
 import jsonata = require('jsonata');
-import type { StreamIngestionInput } from '@saebyn/glowing-telegram-cdk-constructs';
+import { ingestionImagesFromRelease, StreamIngestionPipeline, type StreamIngestionInput } from '@saebyn/glowing-telegram-cdk-constructs';
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as batch from 'aws-cdk-lib/aws-batch';
@@ -199,6 +199,7 @@ test('processing validates identifiers and destinations before processing and de
     ...input, recordings: [item, { ...item, recording_id: 'b', output_key: 'b' }],
   })).toBe(true);
   for (const override of [
+    { stream_playlist_key: 'stream/index.m3u8' },
     { language: '' }, { summarization_instructions: 4 },
     { initial_context: { transcription: 42 } }, { initial_context: 'invalid' },
     { stream_id: '' }, { speech_track_number: -1 }, { speech_track_number: 0.5 },
@@ -343,7 +344,11 @@ test('provisions the ingestion state image repository through the existing RepoS
     environmentName: 'unit-testing',
     githubOwner: 'saebyn',
   });
-  Template.fromStack(stack).hasResourceProperties('AWS::ECR::Repository', {
+  const template = Template.fromStack(stack);
+  template.hasResourceProperties('AWS::ECR::Repository', {
+    RepositoryName: 'glowing-telegram/generate-stream-playlist-lambda',
+  });
+  template.hasResourceProperties('AWS::ECR::Repository', {
     RepositoryName: 'glowing-telegram/ingestion-state-lambda',
   });
 });
@@ -416,4 +421,38 @@ test('only the GT media-ready subscriber invalidates the playlist', () => {
     Properties: { Environment: { Variables: { DISTRIBUTION_ID: Match.anyValue() } } },
   });
   expect(JSON.stringify(statementsFor(template, subscriber))).toContain('cloudfront:CreateInvalidation');
+});
+
+test('optional playlist task receives an ordered array even for a single recording', async () => {
+  const stack = new cdk.Stack();
+  const queue = batch.JobQueue.fromJobQueueArn(stack, 'Queue',
+    stack.formatArn({ service: 'batch', resource: 'job-queue', resourceName: 'test' }));
+  new StreamIngestionPipeline(stack, 'Pipeline', {
+    ingestionState: cdk.aws_lambda.Function.fromFunctionName(stack, 'Adapter', 'state'),
+    originalsBucket: new s3.Bucket(stack, 'Originals'),
+    mediaBucket: new s3.Bucket(stack, 'Media'),
+    cpuJobQueue: queue, gpuJobQueue: queue,
+    openaiSecret: new secretsmanager.Secret(stack, 'Secret'),
+    images: ingestionImagesFromRelease(stack, {
+      repositoryPrefix: 'example', version: 'v1', includeStreamPlaylist: true,
+    }),
+  });
+  const [machine] = Object.values(Template.fromStack(stack).findResources('AWS::StepFunctions::StateMachine'));
+  const states = JSON.parse(machine.Properties.DefinitionString['Fn::Join'][1]
+    .map((part: unknown) => typeof part === 'string' ? part : 'token').join('')).States;
+  const condition = states['Validate processing input'].Choices[0].Condition;
+  const init = states['Initialize processing'].Output.stream_playlist_key;
+  const payload = states['Generate stream playlist'].Arguments.Payload;
+  for (const ids of [['b'], ['b', 'a']]) {
+    const recordings = ids.map(id => ({ recording_id: id, input_key: id, output_key: id }));
+    const base = { stream_id: 's', speech_track_number: 0, recordings };
+    expect(await evaluate(condition, base)).toBe(true);
+    expect(await evaluate(init, base)).toBeNull();
+    expect(await evaluate(condition, { ...base, stream_playlist_key: 'bad.ts' })).toBe(false);
+    const input = { ...base, stream_playlist_key: 's/index.m3u8' };
+    expect(await evaluate(condition, input)).toBe(true);
+    expect(await evaluate(init, input)).toBe(input.stream_playlist_key);
+    expect(await evaluate(payload.recording_ids, input)).toEqual(ids);
+    expect(await evaluate(payload.stream_playlist_key, input)).toBe(input.stream_playlist_key);
+  }
 });

@@ -73,6 +73,11 @@ async fn handler(
     event: LambdaEvent<Request>,
 ) -> Result<Response, ErrorResponse> {
     match event.payload {
+        Request::GetRecordingPlaylists { recording_ids } => {
+            let playlists =
+                workflow::playlists(app_context, recording_ids).await?;
+            Ok(Response::GetRecordingPlaylists { playlists })
+        }
         Request::GetStreamIngestionSource { stream_id } => {
             let source = workflow::source(app_context, stream_id).await?;
             Ok(Response::GetStreamIngestionSource { source })

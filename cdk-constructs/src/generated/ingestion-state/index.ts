@@ -37,7 +37,7 @@ export type HlsUpload = { playlist_key: string, segments: Array<HlsSegment>, };
  * Add further operations as new workers adopt the interface. The recording
  * identifier does not prescribe a database key or any other storage model.
  */
-export type IngestionStateRequest = { "operation": "get_stream_ingestion_source", stream_id: string, } | { "operation": "set_recording_count", stream_id: string, count: number, } | { "operation": "associate_recording", stream_id: string, recording_id: string, } | { "operation": "get_recording_ingestion_info", recording_id: string, } | { "operation": "set_recording_start_time", recording_id: string, start_time: number, } | { "operation": "get_embedding_input", recording_id: string, } | { "operation": "save_embeddings", recording_id: string, results: EmbeddingResults, } | { "operation": "get_ingestion_versions", recording_id: string, } | { "operation": "save_video_ingestion_results", recording_id: string, results: VideoIngestionResults, } | { "operation": "get_transcription_metadata", recording_id: string, } | { "operation": "save_transcription", recording_id: string, transcription: Transcription, } | { "operation": "get_transcription", recording_id: string, } | { "operation": "save_summary", recording_id: string, summary: SummarizationOutput, };
+export type IngestionStateRequest = { "operation": "get_recording_playlists", recording_ids: Array<string>, } | { "operation": "get_stream_ingestion_source", stream_id: string, } | { "operation": "set_recording_count", stream_id: string, count: number, } | { "operation": "associate_recording", stream_id: string, recording_id: string, } | { "operation": "get_recording_ingestion_info", recording_id: string, } | { "operation": "set_recording_start_time", recording_id: string, start_time: number, } | { "operation": "get_embedding_input", recording_id: string, } | { "operation": "save_embeddings", recording_id: string, results: EmbeddingResults, } | { "operation": "get_ingestion_versions", recording_id: string, } | { "operation": "save_video_ingestion_results", recording_id: string, results: VideoIngestionResults, } | { "operation": "get_transcription_metadata", recording_id: string, } | { "operation": "save_transcription", recording_id: string, transcription: Transcription, } | { "operation": "get_transcription", recording_id: string, } | { "operation": "save_summary", recording_id: string, summary: SummarizationOutput, };
 
 /**
  * Successful responses from a host's ingestion state Lambda.
@@ -45,7 +45,7 @@ export type IngestionStateRequest = { "operation": "get_stream_ingestion_source"
  * Save operations acknowledge completed persistence. A handler must return an
  * error through its Lambda runtime if the write has not succeeded.
  */
-export type IngestionStateResponse = { "operation": "get_stream_ingestion_source", source: StreamIngestionSource, } | { "operation": "set_recording_count", } | { "operation": "associate_recording", } | { "operation": "get_recording_ingestion_info", info: RecordingIngestionInfo, } | { "operation": "set_recording_start_time", } | { "operation": "get_embedding_input", input: EmbeddingInput, } | { "operation": "save_embeddings", } | { "operation": "get_ingestion_versions", versions: { [key in string]: string }, } | { "operation": "save_video_ingestion_results", } | { "operation": "get_transcription_metadata", metadata: TranscriptionMetadata, } | { "operation": "save_transcription", } | { "operation": "get_transcription", transcription: Transcription, } | { "operation": "save_summary", };
+export type IngestionStateResponse = { "operation": "get_recording_playlists", playlists: Array<RecordingPlaylist>, } | { "operation": "get_stream_ingestion_source", source: StreamIngestionSource, } | { "operation": "set_recording_count", } | { "operation": "associate_recording", } | { "operation": "get_recording_ingestion_info", info: RecordingIngestionInfo, } | { "operation": "set_recording_start_time", } | { "operation": "get_embedding_input", input: EmbeddingInput, } | { "operation": "save_embeddings", } | { "operation": "get_ingestion_versions", versions: { [key in string]: string }, } | { "operation": "save_video_ingestion_results", } | { "operation": "get_transcription_metadata", metadata: TranscriptionMetadata, } | { "operation": "save_transcription", } | { "operation": "get_transcription", transcription: Transcription, } | { "operation": "save_summary", };
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
@@ -54,6 +54,11 @@ export type RecordingIngestionInfo = { audio_key: string,
  * Recording duration in seconds, including fractional seconds.
  */
 duration: number, };
+
+/**
+ * Persisted media-bucket key for one recording. Response order is unspecified.
+ */
+export type RecordingPlaylist = { recording_id: string, playlist_key: string, };
 
 /**
  * A silence interval in seconds.

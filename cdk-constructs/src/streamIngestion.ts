@@ -36,6 +36,8 @@ export interface StreamIngestionInput {
   recordings: IngestionRecording[];
   /** Zero-based FFmpeg audio index shared by all recordings. */
   speech_track_number: number;
+  /** Optional combined HLS manifest destination in the media bucket. */
+  stream_playlist_key?: string;
   initial_context?: IngestionContext;
   language?: string;
   summarization_instructions?: string;
@@ -58,11 +60,12 @@ export interface IngestionWorkerImages {
   readonly audioTranscriber: IngestionImage;
   readonly embeddingService: IngestionImage;
   readonly summarizeTranscription: IngestionImage;
+  readonly generateStreamPlaylist?: IngestionImage;
 }
 
 export function ingestionImagesFromRelease(
   scope: Construct,
-  options: { repositoryPrefix: string; version: string },
+  options: { repositoryPrefix: string; version: string; includeStreamPlaylist?: boolean },
 ): IngestionWorkerImages {
   const image = (name: string): IngestionImage => ({
     repository: ecr.Repository.fromRepositoryName(scope, name, `${options.repositoryPrefix}/${name}`),
@@ -73,6 +76,9 @@ export function ingestionImagesFromRelease(
     audioTranscriber: image('audio-transcription'),
     embeddingService: image('embedding-service'),
     summarizeTranscription: image('summarize-transcription-lambda'),
+    ...(options.includeStreamPlaylist && {
+      generateStreamPlaylist: image('generate-stream-playlist-lambda'),
+    }),
   };
 }
 
@@ -105,7 +111,7 @@ export class StreamIngestionPipeline extends Construct {
     this.ingestionState = props.ingestionState;
     const { ingestionState, images, openaiSecret, mediaBucket } = props;
     for (const image of Object.values(images)) {
-      if (!image.tagOrDigest?.trim()) throw new Error('Each ingestion image requires a tag or digest');
+      if (image && !image.tagOrDigest?.trim()) throw new Error('Each ingestion image requires a tag or digest');
     }
     this.audioTranscriberJob = new AudioTranscriberJob(this, 'Audio', {
       ingestionState, outputBucket: mediaBucket, image: images.audioTranscriber,
@@ -250,6 +256,10 @@ def handler(event, context):
     props: StreamIngestionPipelineProps,
     summarizeTranscription: lambda.IFunction,
   ): stepfunctions.DefinitionBody {
+    const playlist = props.images.generateStreamPlaylist;
+    const playlistCheck = playlist
+      ? "($not($exists($in.stream_playlist_key)) or ($type($in.stream_playlist_key) = 'string' and $contains($in.stream_playlist_key, /[.]m3u8$/)))"
+      : '$not($exists($in.stream_playlist_key))';
     const validate = stepfunctions.Choice.jsonata(this, 'Validate processing input');
     const valid = stepfunctions.Condition.jsonata(`{% (
       $in := $states.input;
@@ -258,7 +268,7 @@ def handler(event, context):
       $track := $in.speech_track_number;
       $context := $in.initial_context;
       $optionalText := function($v) { $not($exists($v)) or $type($v) = 'string' };
-      $nonempty($in.stream_id) and $type($items) = 'array' and $count($items) > 0
+      ${playlistCheck} and $nonempty($in.stream_id) and $type($items) = 'array' and $count($items) > 0
         and ($not($exists($context)) or $type($context) = 'object')
         and ($not($exists($in.language)) or $nonempty($in.language))
         and ($not($exists($in.summarization_instructions)) or $nonempty($in.summarization_instructions))
@@ -272,6 +282,9 @@ def handler(event, context):
       outputs: {
         stream_id: '{% $states.input.stream_id %}',
         recordings: '{% $states.input.recordings %}',
+        ...(playlist && {
+          stream_playlist_key: '{% $exists($states.input.stream_playlist_key) ? $states.input.stream_playlist_key : null %}',
+        }),
         speech_track_number: '{% $states.input.speech_track_number %}',
         count: '{% $count($states.input.recordings) %}',
         language: `{% $states.input.language ? $states.input.language : ${JSON.stringify(props.transcription?.language ?? 'en')} %}`,
@@ -546,9 +559,43 @@ def handler(event, context):
     validate.when(valid, initialize).otherwise(new stepfunctions.Fail(this, 'Invalid ingestion input'));
     initialize
       .next(this.notify('IngestionStarted', props.eventBus))
-      .next(ingestAllVideos)
-      .next(this.notify('IngestionMediaReady', props.eventBus))
-      .next(loopOverVideos);
+      .next(ingestAllVideos);
+    const ready = this.notify('IngestionMediaReady', props.eventBus);
+    if (playlist) {
+      const generator = new lambda.DockerImageFunction(this, 'StreamPlaylistGenerator', {
+        code: lambda.DockerImageCode.fromEcr(playlist.repository, { tagOrDigest: playlist.tagOrDigest }),
+        timeout: cdk.Duration.minutes(5),
+        memorySize: 512,
+        tracing: lambda.Tracing.ACTIVE,
+        loggingFormat: lambda.LoggingFormat.JSON,
+        logGroup: new logs.LogGroup(this, 'PlaylistLogs', {
+          retention: logs.RetentionDays.ONE_WEEK,
+          removalPolicy: cdk.RemovalPolicy.DESTROY,
+        }),
+        environment: {
+          MEDIA_BUCKET: props.mediaBucket.bucketName,
+          INGESTION_STATE_FUNCTION_ARN: props.ingestionState.functionArn,
+          RUST_LOG: 'info',
+        },
+      });
+      props.ingestionState.grantInvoke(generator);
+      props.mediaBucket.grantRead(generator, '*.m3u8');
+      props.mediaBucket.grantPut(generator, '*.m3u8');
+      const generate = tasks.LambdaInvoke.jsonata(this, 'Generate stream playlist', {
+        lambdaFunction: generator,
+        payload: stepfunctions.TaskInput.fromObject({
+          recording_ids: '{% [$states.input.recordings.recording_id] %}',
+          stream_playlist_key: '{% $states.input.stream_playlist_key %}',
+        }),
+        outputs: '{% $states.input %}',
+      });
+      ingestAllVideos.next(new stepfunctions.Choice(this, 'Stream playlist requested')
+        .when(stepfunctions.Condition.isString('$.stream_playlist_key'), generate.next(ready))
+        .otherwise(ready));
+    } else {
+      ingestAllVideos.next(ready);
+    }
+    ready.next(loopOverVideos);
 
     selectRecording
       .next(getRecordingInfo)

@@ -15,7 +15,37 @@ pub struct RecordingIngestionInfo {
     pub duration: f64,
 }
 
+/// Persisted media-bucket key for one recording. Response order is unspecified.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RecordingPlaylist {
+    pub recording_id: String,
+    pub playlist_key: String,
+}
+
 impl Client {
+    /// Fetch recording playlist locations in one host invocation.
+    ///
+    /// # Errors
+    /// Returns an error on invocation, handler or protocol failure.
+    pub async fn get_recording_playlists(
+        &self,
+        recording_ids: &[String],
+    ) -> Result<Vec<RecordingPlaylist>, Error> {
+        match self
+            .invoke(Request::GetRecordingPlaylists {
+                recording_ids: recording_ids.to_vec(),
+            })
+            .await?
+        {
+            Response::GetRecordingPlaylists { playlists } => Ok(playlists),
+            response => Err(Error::UnexpectedResponse {
+                expected: "get_recording_playlists",
+                actual: response.operation(),
+            }),
+        }
+    }
+
     /// Retrieve the source object prefix for a stream.
     ///
     /// # Errors

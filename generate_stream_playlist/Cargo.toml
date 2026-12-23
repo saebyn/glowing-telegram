@@ -1,0 +1,26 @@
+[package]
+name = "generate_stream_playlist"
+version = "0.1.0"
+edition = "2024"
+description = "Assemble a stream HLS playlist from recording manifests"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aws-config.workspace = true
+aws-sdk-lambda.workspace = true
+aws-sdk-s3.workspace = true
+gt_app.workspace = true
+gt_ingestion_state.workspace = true
+lambda_runtime.workspace = true
+percent-encoding = "2"
+serde.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

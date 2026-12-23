@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { Construct } from 'constructs';
 import { App, Stack } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { JobQueue } from 'aws-cdk-lib/aws-batch';
@@ -27,7 +28,9 @@ export function checkIngestion(app: App) {
     ...props,
     outputLayout: 'recording-first',
     images: {
-      ...props.images,
+      ...ingestionImagesFromRelease(new Construct(stack, 'PlaylistImages'), {
+        repositoryPrefix: 'example', version: 'v1', includeStreamPlaylist: true,
+      }),
       videoIngestor: { ...props.images.videoIngestor, tagOrDigest: 'v2' },
     },
     eventBus: new EventBus(stack, 'CustomBus'),
@@ -44,6 +47,34 @@ export function checkIngestion(app: App) {
   });
   template.hasResourceProperties('AWS::Events::Rule', {
     EventPattern: { source: ['aws.states'], detail: { status: ['SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED'] } },
+  });
+  const generators = Object.values(template.findResources('AWS::Lambda::Function'))
+    .filter(fn => fn.Properties.Environment?.Variables.MEDIA_BUCKET);
+  assert.equal(generators.length, 1);
+  const generator = generators[0].Properties;
+  assert.match(JSON.stringify(generator.Code), /generate-stream-playlist-lambda:v1/);
+  const role = generator.Role['Fn::GetAtt'][0];
+  const grants = JSON.stringify(Object.values(template.findResources('AWS::IAM::Policy'))
+    .filter(policy => policy.Properties.Roles.some((r: { Ref: string }) => r.Ref === role)));
+  for (const action of ['lambda:InvokeFunction', 's3:GetObject', 's3:PutObject', '*.m3u8']) {
+    assert.ok(grants.includes(action), action);
+  }
+  assert.doesNotMatch(grants, /Originals|s3:Delete|secretsmanager:|dynamodb:/);
+  const workflows = Object.values(template.findResources('AWS::StepFunctions::StateMachine'))
+    .map(resource => JSON.parse(resource.Properties.DefinitionString['Fn::Join'][1]
+      .map((part: unknown) => typeof part === 'string' ? part : 'token').join('')).States);
+  const enabled = workflows.find(states => states['Generate stream playlist']);
+  const disabled = workflows.find(states => !states['Generate stream playlist']);
+  assert.equal(disabled['Ingest all videos'].Next, 'IngestionMediaReady');
+  const choice = enabled[enabled['Ingest all videos'].Next];
+  assert.equal(choice.Default, 'IngestionMediaReady');
+  assert.equal(choice.Choices[0].Next, 'Generate stream playlist');
+  const task = enabled['Generate stream playlist'];
+  assert.equal(task.Next, 'IngestionMediaReady');
+  assert.equal(task.Output, '{% $states.input %}');
+  assert.deepEqual(task.Arguments.Payload, {
+    recording_ids: '{% [$states.input.recordings.recording_id] %}',
+    stream_playlist_key: '{% $states.input.stream_playlist_key %}',
   });
   const jobs = Object.values(template.findResources('AWS::Batch::JobDefinition'));
   const withLayout = jobs.filter(job => job.Properties.ContainerProperties.Environment

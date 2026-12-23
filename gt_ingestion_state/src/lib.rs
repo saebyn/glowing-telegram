@@ -99,6 +99,9 @@ pub struct SummarizationOutput {
 #[serde(tag = "operation", rename_all = "snake_case")]
 #[cfg_attr(feature = "typescript", ts(rename = "IngestionStateRequest"))]
 pub enum Request {
+    GetRecordingPlaylists {
+        recording_ids: Vec<String>,
+    },
     GetStreamIngestionSource {
         stream_id: String,
     },
@@ -156,6 +159,7 @@ pub enum Request {
 #[serde(tag = "operation", rename_all = "snake_case")]
 #[cfg_attr(feature = "typescript", ts(rename = "IngestionStateResponse"))]
 pub enum Response {
+    GetRecordingPlaylists { playlists: Vec<RecordingPlaylist> },
     GetStreamIngestionSource { source: StreamIngestionSource },
     SetRecordingCount {},
     AssociateRecording {},
@@ -174,6 +178,7 @@ pub enum Response {
 impl Response {
     const fn operation(&self) -> &'static str {
         match self {
+            Self::GetRecordingPlaylists { .. } => "get_recording_playlists",
             Self::GetStreamIngestionSource { .. } => {
                 "get_stream_ingestion_source"
             }

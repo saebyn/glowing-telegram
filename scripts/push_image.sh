@@ -21,6 +21,10 @@ case $SERVICE in
     FUNCTION_NAME="AppStack-APIAiChatLambda6FCC65B9-cKJPcgIBdSRA"
     ECR_REPOSITORY="glowing-telegram/ai-chat-lambda"
     ;;
+  generate_stream_playlist)
+    FUNCTION_NAME=""
+    ECR_REPOSITORY="glowing-telegram/generate-stream-playlist-lambda"
+    ;;
   summarize_transcription)
     FUNCTION_NAME="AppStack-StreamIngestionSummarizeTranscriptionLamb-DvNQhxeKUk43"
     ECR_REPOSITORY="glowing-telegram/summarize-transcription-lambda"

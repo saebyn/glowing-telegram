@@ -131,3 +131,99 @@ pub async fn set_start_time(
     )
     .await
 }
+
+pub async fn playlists(
+    ctx: &AppContext,
+    ids: Vec<String>,
+) -> Result<Vec<gt_ingestion_state::RecordingPlaylist>, ErrorResponse> {
+    use aws_sdk_dynamodb::types::KeysAndAttributes;
+    use std::collections::{HashMap, HashSet};
+
+    let table = &ctx.config.metadata_table_name;
+    let mut missing: HashSet<_> = ids.iter().collect();
+    if ids.is_empty()
+        || missing.len() != ids.len()
+        || ids.iter().any(String::is_empty)
+    {
+        return Err(ErrorResponse(
+            "InvalidInput",
+            "Expected unique recording IDs",
+        ));
+    }
+    let mut playlists = Vec::with_capacity(ids.len());
+    // BatchGetItem accepts up to 100 keys and may return only a subset.
+    for chunk in ids.chunks(100) {
+        let keys = chunk
+            .iter()
+            .map(|id| {
+                HashMap::from([("key".into(), AttributeValue::S(id.clone()))])
+            })
+            .collect();
+        let request = KeysAndAttributes::builder()
+            .set_keys(Some(keys))
+            .consistent_read(true)
+            .projection_expression("#key, hls_playlist")
+            .expression_attribute_names("#key", "key")
+            .build()
+            .map_err(storage_error)?;
+        let mut pending = Some(HashMap::from([(table.clone(), request)]));
+        for attempt in 0..=4 {
+            let mut batch = ctx
+                .dynamodb
+                .batch_get_item()
+                .set_request_items(pending.take())
+                .send()
+                .await
+                .map_err(storage_error)?;
+            let items = batch
+                .responses
+                .as_mut()
+                .and_then(|r| r.remove(table))
+                .unwrap_or_default();
+            for item in items {
+                let field = |name: &str| {
+                    item.get(name)
+                        .and_then(|v| v.as_s().ok())
+                        .filter(|v| !v.is_empty())
+                        .cloned()
+                        .ok_or(ErrorResponse(
+                            "InvalidInput",
+                            "Missing recording playlist metadata",
+                        ))
+                };
+                let recording_id = field("key")?;
+                if !missing.remove(&recording_id) {
+                    return Err(ErrorResponse(
+                        "InvalidInput",
+                        "Unexpected recording ID",
+                    ));
+                }
+                playlists.push(gt_ingestion_state::RecordingPlaylist {
+                    recording_id,
+                    playlist_key: field("hls_playlist")?,
+                });
+            }
+            pending = batch.unprocessed_keys.filter(|keys| !keys.is_empty());
+            if pending.is_none() {
+                break;
+            }
+            if attempt == 4 {
+                return Err(ErrorResponse(
+                    "ServerError",
+                    "Unprocessed recording playlist keys",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                50 << attempt,
+            ))
+            .await;
+        }
+    }
+    if !missing.is_empty() {
+        return Err(ErrorResponse(
+            "ItemNotFound",
+            "Recording playlist not found",
+        ));
+    }
+    Ok(playlists)
+}

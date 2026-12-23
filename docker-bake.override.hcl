@@ -77,6 +77,12 @@ target "ingestion_state" {
   ]
 }
 
+target "generate_stream_playlist" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/generate-stream-playlist-lambda:${IMAGE_TAG}"
+  ]
+}
+
 target "summarize_transcription" {
   tags = [
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/summarize-transcription-lambda:${IMAGE_TAG}"
