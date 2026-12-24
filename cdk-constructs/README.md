@@ -157,7 +157,7 @@ Version 1 details include `version`, `state_machine_arn`, `execution_arn` and
 | Detail type | Timing and additional fields |
 | --- | --- |
 | IngestionStarted | After validation, with recording_count |
-| IngestionMediaReady | All videos processed and associated and any requested playlist published, with recording_count |
+| IngestionMediaReady | After all recording offsets are saved, before transcription. Includes recording_count, duration in seconds and, only after successful playlist generation, stream_playlist_key |
 | IngestionCompleted | Successful execution, with recording_count and duration |
 | IngestionFailed | Terminal failure, with status FAILED, TIMED_OUT or ABORTED |
 
