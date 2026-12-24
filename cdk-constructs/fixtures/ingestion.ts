@@ -65,12 +65,16 @@ export function checkIngestion(app: App) {
       .map((part: unknown) => typeof part === 'string' ? part : 'token').join('')).States);
   const enabled = workflows.find(states => states['Generate stream playlist']);
   const disabled = workflows.find(states => !states['Generate stream playlist']);
-  assert.equal(disabled['Ingest all videos'].Next, 'IngestionMediaReady');
-  const choice = enabled[enabled['Ingest all videos'].Next];
+  for (const states of [enabled, disabled]) {
+    assert.equal(states['Ingest all videos'].Next, 'Loop over Videos');
+    assert.equal(states.IngestionMediaReady.Next, 'Loop over audio');
+  }
+  assert.equal(disabled['Loop over Videos'].Default, 'IngestionMediaReady');
+  const choice = enabled[enabled['Loop over Videos'].Default];
   assert.equal(choice.Default, 'IngestionMediaReady');
   assert.equal(choice.Choices[0].Next, 'Generate stream playlist');
   const task = enabled['Generate stream playlist'];
-  assert.equal(task.Next, 'IngestionMediaReady');
+  assert.equal(enabled[task.Next].Parameters.Entries[0].Detail['stream_playlist_key.$'], '$.stream_playlist_key');
   assert.equal(task.Output, '{% $states.input %}');
   assert.deepEqual(task.Arguments.Payload, {
     recording_ids: '{% [$states.input.recordings.recording_id] %}',
