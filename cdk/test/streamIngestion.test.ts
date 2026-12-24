@@ -238,13 +238,20 @@ test('routes workflow persistence through the adapter and preserves worker input
     expect(states[event].Parameters.Entries[0].DetailType).toBe(event);
     expect(states[event].ResultPath).toBeNull();
   }
-  expect(states['Loop over Videos'].Default).toBe('Processing result');
+  expect(states['Loop over audio'].Default).toBe('Processing result');
   expect(states['Processing result'].Parameters).toEqual({
     'stream_id.$': '$.stream_id', 'recording_count.$': '$.count', 'duration.$': '$.iterator.start_time',
   });
   expect(JSON.stringify(states)).not.toMatch(/cloudfront/i);
-  expect(map.Next).toBe('IngestionMediaReady');
-  expect(states[map.Next].Next).toBe('Loop over Videos');
+  expect(map.Next).toBe('Loop over Videos');
+  expect(states[map.Next].Default).toBe('IngestionMediaReady');
+  const ready = states.IngestionMediaReady;
+  expect(ready.Parameters.Entries[0].Detail['duration.$']).toBe('$.iterator.start_time');
+  expect(ready.Parameters.Entries[0].Detail['stream_playlist_key.$']).toBeUndefined();
+  expect(ready.Next).toBe('Loop over audio');
+  expect(states[ready.Next].Choices[0].Next).toBe('Select audio');
+  expect(states['Generate Embeddings'].Next).toBe('Next audio');
+  expect(states['Next audio'].Next).toBe(ready.Next);
   expect(states['Loop over Videos'].Choices[0].Next).toBe('Select recording');
   expect(states['Select recording'].Parameters['item.$']).toBe('States.ArrayGetItem($.recordings, $.iterator.index)');
   const parallel = states['Ingest all videos'].ItemProcessor.States;
@@ -288,10 +295,11 @@ test('routes workflow persistence through the adapter and preserves worker input
     operation: 'set_recording_start_time', 'recording_id.$': recordingId,
     'start_time.$': '$.iterator.start_time',
   });
-  expect(position.Next).toBe('Transcribe Audio to Text');
-  const audio = states[position.Next];
+  expect(position.Next).toBe('Increment index');
+  expect(states['Select audio'].Next).toBe('Transcribe Audio to Text');
+  const audio = states['Transcribe Audio to Text'];
   expect(audio.Parameters.Parameters).toEqual({
-    'input_key.$': '$.recording.audio_key', 'item_key.$': recordingId,
+    'input_key.$': '$.current.audio_key', 'item_key.$': recordingId,
     'language.$': '$.language', 'initial_prompt.$': '$.context.transcription',
   });
   expect(audio.Next).toBe('Summarize Transcription');
@@ -320,6 +328,7 @@ test('accumulates fractional seconds across recordings without rounding each dur
     context: { transcription: 'prompt', summarization: 'summary' },
     recordings: ['a', 'b', 'c', 'd'].map(recording_id => ({ recording_id })),
   };
+  let keys: string[] = [];
   let iterator = states['Initialize processing'].Output.iterator;
   const cases = [
     { duration: 1200.4, nextStart: 1200.4 },
@@ -328,7 +337,10 @@ test('accumulates fractional seconds across recordings without rounding each dur
     { duration: 2, nextStart: 2403.55 },
   ];
   for (const [index, { duration, nextStart }] of cases.entries()) {
-    const result = await evaluate(advance.Output, { ...stream, iterator, recording: { duration } });
+    const result = await evaluate(advance.Output, { ...stream, iterator, audio_keys: keys,
+      recording: { duration, audio_key: String(index) } });
+    expect(result.audio_keys).toEqual([...keys, String(index)]);
+    keys = result.audio_keys;
     expect(result).toMatchObject(stream);
     iterator = result.iterator;
     expect(iterator.index).toBe(index + 1);
@@ -441,6 +453,11 @@ test('optional playlist task receives an ordered array even for a single recordi
   const states = JSON.parse(machine.Properties.DefinitionString['Fn::Join'][1]
     .map((part: unknown) => typeof part === 'string' ? part : 'token').join('')).States;
   const condition = states['Validate processing input'].Choices[0].Condition;
+  expect(states['Loop over Videos'].Default).toBe('Stream playlist requested');
+  expect(states['Stream playlist requested'].Default).toBe('IngestionMediaReady');
+  const published = states[states['Generate stream playlist'].Next];
+  expect(published.Parameters.Entries[0].Detail['stream_playlist_key.$']).toBe('$.stream_playlist_key');
+  expect(published.Next).toBe('Loop over audio');
   const init = states['Initialize processing'].Output.stream_playlist_key;
   const payload = states['Generate stream playlist'].Arguments.Payload;
   for (const ids of [['b'], ['b', 'a']]) {

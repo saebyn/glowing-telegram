@@ -221,8 +221,8 @@ def handler(event, context):
     });
   }
 
-  private notify(detailType: 'IngestionStarted' | 'IngestionMediaReady', eventBus?: events.IEventBus) {
-    return new tasks.EventBridgePutEvents(this, detailType, {
+  private notify(detailType: 'IngestionStarted' | 'IngestionMediaReady', eventBus?: events.IEventBus, withPlaylist = false) {
+    return new tasks.EventBridgePutEvents(this, withPlaylist ? 'Media ready with playlist' : detailType, {
       entries: [{
         source, detailType, eventBus,
         detail: stepfunctions.TaskInput.fromObject({
@@ -230,6 +230,8 @@ def handler(event, context):
           'execution_arn.$': '$$.Execution.Id',
           'state_machine_arn.$': '$$.StateMachine.Id',
           'stream_id.$': '$.stream_id',
+          ...(detailType === 'IngestionMediaReady' ? { 'duration.$': '$.iterator.start_time' } : {}),
+          ...(withPlaylist ? { 'stream_playlist_key.$': '$.stream_playlist_key' } : {}),
           'recording_count.$': '$.count',
         }),
       }],
@@ -289,6 +291,8 @@ def handler(event, context):
         count: '{% $count($states.input.recordings) %}',
         language: `{% $states.input.language ? $states.input.language : ${JSON.stringify(props.transcription?.language ?? 'en')} %}`,
         summarization_instructions: '{% $states.input.summarization_instructions ? $states.input.summarization_instructions : null %}',
+        audio_keys: [],
+        audio_index: 0,
         iterator: { index: 0, start_time: 0 },
         context: {
           transcription: `{% $states.input.initial_context.transcription ? $states.input.initial_context.transcription : '' %}`,
@@ -324,7 +328,17 @@ def handler(event, context):
           '$.count',
         ),
         selectRecording,
-      )
+      );
+
+    const selectAudio = new stepfunctions.Pass(this, 'Select audio', {
+      parameters: {
+        'item.$': 'States.ArrayGetItem($.recordings, $.audio_index)',
+        'audio_key.$': 'States.ArrayGetItem($.audio_keys, $.audio_index)',
+      },
+      resultPath: '$.current',
+    });
+    const loopAudio = new stepfunctions.Choice(this, 'Loop over audio')
+      .when(stepfunctions.Condition.numberLessThanJsonPath('$.audio_index', '$.count'), selectAudio)
       .otherwise(new stepfunctions.Pass(this, 'Processing result', {
         parameters: {
           'stream_id.$': '$.stream_id',
@@ -360,6 +374,7 @@ def handler(event, context):
     const incrementIndex = stepfunctions.Pass.jsonata(this, 'Increment index', {
       comment: 'Advance to the next recording while preserving fractional seconds',
       outputs: `{% $merge([$states.input, {
+        "audio_keys": $append($states.input.audio_keys, [$states.input.recording.audio_key]),
         "iterator": {
           "index": $states.input.iterator.index + 1,
           "start_time": $states.input.iterator.start_time + $states.input.recording.duration
@@ -560,6 +575,9 @@ def handler(event, context):
     initialize
       .next(this.notify('IngestionStarted', props.eventBus))
       .next(ingestAllVideos);
+    // Finish the ordered timeline before publishing any playable media.
+    ingestAllVideos.next(loopOverVideos);
+    selectRecording.next(getRecordingInfo).next(setStartTime).next(incrementIndex).next(loopOverVideos);
     const ready = this.notify('IngestionMediaReady', props.eventBus);
     if (playlist) {
       const generator = new lambda.DockerImageFunction(this, 'StreamPlaylistGenerator', {
@@ -589,24 +607,24 @@ def handler(event, context):
         }),
         outputs: '{% $states.input %}',
       });
-      ingestAllVideos.next(new stepfunctions.Choice(this, 'Stream playlist requested')
-        .when(stepfunctions.Condition.isString('$.stream_playlist_key'), generate.next(ready))
+      const published = this.notify('IngestionMediaReady', props.eventBus, true);
+      published.next(loopAudio);
+      loopOverVideos.otherwise(new stepfunctions.Choice(this, 'Stream playlist requested')
+        .when(stepfunctions.Condition.isString('$.stream_playlist_key'), generate.next(published))
         .otherwise(ready));
     } else {
-      ingestAllVideos.next(ready);
+      loopOverVideos.otherwise(ready);
     }
-    ready.next(loopOverVideos);
+    ready.next(loopAudio);
 
-    selectRecording
-      .next(getRecordingInfo)
-      .next(setStartTime)
+    selectAudio
       .next(
         new tasks.BatchSubmitJob(this, 'Transcribe Audio to Text', {
           jobName: 'transcribe-audio',
           jobDefinitionArn: this.audioTranscriberJob.jobDefinitionArn,
           jobQueueArn: props.gpuJobQueue.jobQueueArn,
           payload: stepfunctions.TaskInput.fromObject({
-            'input_key.$': '$.recording.audio_key',
+            'input_key.$': '$.current.audio_key',
             'item_key.$': recordingId,
             'language.$': '$.language',
             'initial_prompt.$': '$.context.transcription',
@@ -627,8 +645,10 @@ def handler(event, context):
           resultPath: stepfunctions.JsonPath.DISCARD,
         }),
       )
-      .next(incrementIndex)
-      .next(loopOverVideos);
+      .next(stepfunctions.Pass.jsonata(this, 'Next audio', {
+        outputs: '{% $merge([$states.input, {"audio_index": $states.input.audio_index + 1}]) %}',
+      }))
+      .next(loopAudio);
 
     return stepfunctions.DefinitionBody.fromChainable(validate);
   }
