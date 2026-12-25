@@ -617,17 +617,19 @@ def handler(event, context):
 
     selectAudio
       .next(
-        new tasks.BatchSubmitJob(this, 'Transcribe Audio to Text', {
+        tasks.BatchSubmitJob.jsonata(this, 'Transcribe Audio to Text', {
           jobName: 'transcribe-audio',
           jobDefinitionArn: this.audioTranscriberJob.jobDefinitionArn,
           jobQueueArn: props.gpuJobQueue.jobQueueArn,
           payload: stepfunctions.TaskInput.fromObject({
-            'input_key.$': '$.current.audio_key',
-            'item_key.$': recordingId,
-            'language.$': '$.language',
-            'initial_prompt.$': '$.context.transcription',
+            input_key: '{% $states.input.current.audio_key %}',
+            item_key: '{% $states.input.current.item.recording_id %}',
+            language: '{% $states.input.language %}',
+            // Batch rejects empty parameter values. Keep the positional prompt blank
+            // for Whisper without changing the context passed to summarization.
+            initial_prompt: "{% $states.input.context.transcription ? $states.input.context.transcription : ' ' %}",
           }),
-          resultPath: stepfunctions.JsonPath.DISCARD,
+          outputs: '{% $states.input %}',
         }),
       )
       .next(summarizeTranscriptionTask)

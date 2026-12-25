@@ -239,6 +239,28 @@ test('an absent S3 storage class bypasses restore before any string comparison',
   expect(videos[choice.Default].Next).toBe('Ingest Video');
 });
 
+test('transcription supplies a nonempty Batch argument even without preceding speech', async () => {
+  const { child: { states } } = workflows();
+  const audio = states['Transcribe Audio to Text'];
+  expect(audio.QueryLanguage).toBe('JSONata');
+  const parameters = audio.Arguments.Parameters;
+  for (const transcription of ['', 'Earlier speech']) {
+    const input = {
+      current: { audio_key: 'recordings/r1/audio', item: { recording_id: 'r1' } },
+      language: 'fr',
+      context: { transcription, summarization: 'summary' },
+    };
+    const args = Object.fromEntries(await Promise.all(
+      Object.entries(parameters).map(async ([key, value]) => [key, await evaluate(value as string, input)]),
+    ));
+    expect(args).toEqual({
+      input_key: 'recordings/r1/audio', item_key: 'r1', language: 'fr',
+      initial_prompt: transcription || ' ',
+    });
+    expect(await evaluate(audio.Output, input)).toEqual(input);
+  }
+});
+
 test('routes workflow persistence through the adapter and preserves worker inputs', () => {
   const { parent, child: { states } } = workflows();
   const recordingId = '$.current.item.recording_id';
@@ -317,10 +339,6 @@ test('routes workflow persistence through the adapter and preserves worker input
   expect(position.Next).toBe('Increment index');
   expect(states['Select audio'].Next).toBe('Transcribe Audio to Text');
   const audio = states['Transcribe Audio to Text'];
-  expect(audio.Parameters.Parameters).toEqual({
-    'input_key.$': '$.current.audio_key', 'item_key.$': recordingId,
-    'language.$': '$.language', 'initial_prompt.$': '$.context.transcription',
-  });
   expect(audio.Next).toBe('Summarize Transcription');
   expect(states['Generate Embeddings'].Parameters.Parameters).toEqual({ 'video_key.$': recordingId });
   expect(states['Increment index'].Next).toBe('Loop over Videos');
