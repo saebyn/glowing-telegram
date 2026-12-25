@@ -239,24 +239,22 @@ test('an absent S3 storage class bypasses restore before any string comparison',
   expect(videos[choice.Default].Next).toBe('Ingest Video');
 });
 
-test('transcription supplies a nonempty Batch argument even without preceding speech', async () => {
+test('transcription omits blank prompts and preserves nonblank prompts as one argument', async () => {
   const { child: { states } } = workflows();
   const audio = states['Transcribe Audio to Text'];
   expect(audio.QueryLanguage).toBe('JSONata');
-  const parameters = audio.Arguments.Parameters;
-  for (const transcription of ['', 'Earlier speech']) {
+  expect(audio.Arguments.Parameters).toBeUndefined();
+  const command = audio.Arguments.ContainerOverrides.Command;
+  const prompt = ' Earlier speech, "quoted"\nnext line ';
+  for (const transcription of ['', ' ', '\t\n', prompt]) {
     const input = {
       current: { audio_key: 'recordings/r1/audio', item: { recording_id: 'r1' } },
       language: 'fr',
       context: { transcription, summarization: 'summary' },
     };
-    const args = Object.fromEntries(await Promise.all(
-      Object.entries(parameters).map(async ([key, value]) => [key, await evaluate(value as string, input)]),
-    ));
-    expect(args).toEqual({
-      input_key: 'recordings/r1/audio', item_key: 'r1', language: 'fr',
-      initial_prompt: transcription || ' ',
-    });
+    expect(await evaluate(command, input)).toEqual(transcription === prompt
+      ? ['r1', 'recordings/r1/audio', prompt, 'fr']
+      : ['r1', 'recordings/r1/audio', 'fr']);
     expect(await evaluate(audio.Output, input)).toEqual(input);
   }
 });

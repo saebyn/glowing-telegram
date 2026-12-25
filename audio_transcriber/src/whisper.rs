@@ -275,12 +275,14 @@ fn build_whisper_command(
         WhisperModel::Turbo => "turbo",
     };
 
-    let child = Command::new("whisper")
+    let mut command = Command::new("whisper");
+    if !options.initial_prompt.trim().is_empty() {
+        command.arg("--initial_prompt").arg(&options.initial_prompt);
+    }
+    let child = command
         .args([
             "--model",
             model_str,
-            "--initial_prompt",
-            &options.initial_prompt,
             "--model_dir",
             &options.model_dir,
             "--output_format",

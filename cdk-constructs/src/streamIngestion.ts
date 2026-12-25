@@ -621,14 +621,16 @@ def handler(event, context):
           jobName: 'transcribe-audio',
           jobDefinitionArn: this.audioTranscriberJob.jobDefinitionArn,
           jobQueueArn: props.gpuJobQueue.jobQueueArn,
-          payload: stepfunctions.TaskInput.fromObject({
-            input_key: '{% $states.input.current.audio_key %}',
-            item_key: '{% $states.input.current.item.recording_id %}',
-            language: '{% $states.input.language %}',
-            // Batch rejects empty parameter values. Keep the positional prompt blank
-            // for Whisper without changing the context passed to summarization.
-            initial_prompt: "{% $states.input.context.transcription ? $states.input.context.transcription : ' ' %}",
-          }),
+          // Batch rejects blank parameter values. Pass an argv array so an
+          // optional prompt can be omitted without inventing transcript text.
+          containerOverrides: {
+            command: cdk.Token.asList(`{% (
+              $in := $states.input;
+              $prompt := $in.context.transcription;
+              $args := [$in.current.item.recording_id, $in.current.audio_key];
+              $append($args, $trim($prompt) != '' ? [$prompt, $in.language] : [$in.language])
+            ) %}`),
+          },
           outputs: '{% $states.input %}',
         }),
       )

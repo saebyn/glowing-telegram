@@ -32,20 +32,15 @@ async fn main() {
     // Read configuration from environment variables with figment
     let config = load_config().expect("failed to load config");
 
-    // Parse command line arguments
-    let args: Vec<String> = env::args().collect();
-
-    if args.len() != 5 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some((item_key, input_key, initial_prompt, language)) =
+        parse_args(&args)
+    else {
         eprintln!(
-            "Usage: audio_transcriber <item_key> <input_key> <initial_prompt> <language>",
+            "Usage: audio_transcriber <item_key> <input_key> [initial_prompt] <language>"
         );
         std::process::exit(1);
-    }
-
-    let item_key = args[1].clone();
-    let input_key = args[2].clone();
-    let initial_prompt = args[3].clone();
-    let language = args[4].clone();
+    };
 
     tracing::info!("Processing audio with key: {}", input_key);
 
@@ -74,7 +69,7 @@ async fn main() {
         config.ingestion_state_function_arn,
     );
     let metadata = state
-        .get_transcription_metadata(&item_key)
+        .get_transcription_metadata(item_key)
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "Transcribing without timing metadata");
@@ -91,8 +86,8 @@ async fn main() {
     let options = WhisperOptions {
         model: WhisperModel::Turbo,
         model_dir: "/model/".to_string(),
-        initial_prompt,
-        language,
+        initial_prompt: initial_prompt.to_owned(),
+        language: language.to_owned(),
         clip_timestamps,
         verbose: false,
         device: match config.device {
@@ -115,14 +110,44 @@ async fn main() {
     let whisper_output = whisper::run_whisper_on_s3_object(
         &s3,
         &config.input_bucket,
-        &input_key,
+        input_key,
         options,
     )
     .await
     .expect("failed to run whisper");
 
     state
-        .save_transcription(&item_key, whisper_output)
+        .save_transcription(item_key, whisper_output)
         .await
         .expect("failed to persist transcription");
+}
+
+fn parse_args(args: &[String]) -> Option<(&str, &str, &str, &str)> {
+    match args {
+        [item, input, language] => Some((item, input, "", language)),
+        [item, input, prompt, language] => {
+            Some((item, input, prompt, language))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    #[test]
+    fn language_stays_last_with_or_without_a_prompt() {
+        assert_eq!(
+            parse_args(&["id", "audio", "fr"].map(String::from)),
+            Some(("id", "audio", "", "fr"))
+        );
+        assert_eq!(
+            parse_args(
+                &["id", "audio", "prior speech", "fr"].map(String::from)
+            ),
+            Some(("id", "audio", "prior speech", "fr"))
+        );
+        assert!(parse_args(&["id", "audio"].map(String::from)).is_none());
+    }
 }
