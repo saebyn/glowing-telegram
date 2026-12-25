@@ -461,14 +461,12 @@ def handler(event, context):
       'Check if restore needed',
     )
       .when(
-        stepfunctions.Condition.or(
-          stepfunctions.Condition.stringEquals(
-            '$.headObject.StorageClass',
-            'GLACIER',
-          ),
-          stepfunctions.Condition.stringEquals(
-            '$.headObject.StorageClass',
-            'DEEP_ARCHIVE',
+        // HeadObject omits StorageClass for S3 Standard objects.
+        stepfunctions.Condition.and(
+          stepfunctions.Condition.isPresent('$.headObject.StorageClass'),
+          stepfunctions.Condition.or(
+            stepfunctions.Condition.stringEquals('$.headObject.StorageClass', 'GLACIER'),
+            stepfunctions.Condition.stringEquals('$.headObject.StorageClass', 'DEEP_ARCHIVE'),
           ),
         ),
         new stepfunctions.Choice(this, 'Check restore status')

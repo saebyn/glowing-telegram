@@ -220,6 +220,25 @@ test('processing validates identifiers and destinations before processing and de
   expect(await evaluate(context.summarization, { ...input, initial_context: { summarization: 'seed' } })).toBe('seed');
 });
 
+test('an absent S3 storage class bypasses restore before any string comparison', () => {
+  const { child: { states } } = workflows();
+  const videos = states['Ingest all videos'].ItemProcessor.States;
+  const storageClass = '$.headObject.StorageClass';
+  const choice = videos['Check if restore needed'];
+  expect(choice.Choices).toEqual([{
+    And: [
+      { Variable: storageClass, IsPresent: true },
+      { Or: [
+        { Variable: storageClass, StringEquals: 'GLACIER' },
+        { Variable: storageClass, StringEquals: 'DEEP_ARCHIVE' },
+      ] },
+    ],
+    Next: 'Check restore status',
+  }]);
+  expect(choice.Default).toBe('Object in accessible storage');
+  expect(videos[choice.Default].Next).toBe('Ingest Video');
+});
+
 test('routes workflow persistence through the adapter and preserves worker inputs', () => {
   const { parent, child: { states } } = workflows();
   const recordingId = '$.current.item.recording_id';
