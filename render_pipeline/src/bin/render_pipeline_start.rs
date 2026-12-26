@@ -13,6 +13,8 @@ struct Config {
     events: EventConfig,
     staging_bucket: String,
     output_prefix: String,
+    #[serde(default)]
+    input_bucket_aliases: Vec<String>,
     job_queue: String,
     job_definition: String,
     failure_queue: String,
@@ -39,6 +41,7 @@ struct Services {
     sqs: aws_sdk_sqs::Client,
     publisher: Publisher,
     output_prefix: String,
+    input_bucket_aliases: Vec<String>,
     staging_bucket: String,
     job_queue: String,
     job_definition: String,
@@ -52,6 +55,7 @@ impl gt_app::ContextProvider<Config> for Services {
     ) -> impl Future<Output = Self> {
         std::future::ready(Self {
             output_prefix: config.output_prefix,
+            input_bucket_aliases: config.input_bucket_aliases,
             batch: aws_sdk_batch::Client::from_conf(
                 aws_sdk_batch::config::Builder::from(&aws_config)
                     .retry_config(
@@ -168,6 +172,7 @@ async fn start(
     request: &Value,
     effects: &impl Effects,
     output_prefix: &str,
+    aliases: &[String],
     attempt_id: Uuid,
 ) -> Result<Value, Error> {
     if request["operation"] == "cancel" {
@@ -185,11 +190,22 @@ async fn start(
         return Ok(json!({ "rejected": "Invalid render ID" }));
     };
     let cut_list = &request["cutList"];
+    let Some(inputs) = cut_list["inputMedia"].as_array() else {
+        return Ok(json!({ "rejected": "Invalid render cut list" }));
+    };
     if cut_list["version"] != "1.0.0"
-        || !nonempty_array(&cut_list["inputMedia"])
+        || inputs.is_empty()
         || !nonempty_array(&cut_list["outputTrack"])
     {
         return Ok(json!({ "rejected": "Invalid render cut list" }));
+    }
+
+    for alias in inputs.iter().filter_map(|media| media.get("bucketAlias")) {
+        if !alias.as_str().is_some_and(|name| {
+            name == "default" || aliases.iter().any(|allowed| allowed == name)
+        }) {
+            return Ok(json!({ "rejected": "Invalid input bucket alias" }));
+        }
     }
 
     effects
@@ -224,7 +240,14 @@ async fn main() -> Result<(), Error> {
     let services: &Services = &gt_app::create_app_context().await?;
     let output_prefix = &services.output_prefix;
     run(service_fn(move |event: LambdaEvent<Value>| async move {
-        start(&event.payload, services, output_prefix, Uuid::new_v4()).await
+        start(
+            &event.payload,
+            services,
+            output_prefix,
+            &services.input_bucket_aliases,
+            Uuid::new_v4(),
+        )
+        .await
     }))
     .await
 }
@@ -331,7 +354,8 @@ mod tests {
         request: &Value,
         effects: &Fake,
     ) -> Result<Value, Error> {
-        start(request, effects, "renders/", ATTEMPT.parse().unwrap()).await
+        start(request, effects, "renders/", &[], ATTEMPT.parse().unwrap())
+            .await
     }
 
     #[tokio::test]
@@ -354,6 +378,53 @@ mod tests {
                 json!(["submit", ATTEMPT, "render-1"]),
                 json!(["publish", { "version": 1, "renderId": "render-1", "batchJobId": "batch-job" }]),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn checks_every_alias_before_staging_and_preserves_the_selection() {
+        let effects = Fake::default();
+        let mut request = input();
+        let aliases = ["archive".to_owned()];
+        for alias in [json!("other"), json!(""), Value::Null, json!(42)] {
+            request["cutList"]["inputMedia"] =
+                json!([{}, {"bucketAlias": alias}]);
+            let response = start(
+                &request,
+                &effects,
+                "renders/",
+                &aliases,
+                ATTEMPT.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response,
+                json!({"rejected": "Invalid input bucket alias"})
+            );
+        }
+        request["cutList"]["inputMedia"] =
+            json!([{}, {"bucketAlias":"archive"}]);
+        assert!(
+            run_start(&request, &effects)
+                .await
+                .unwrap()
+                .get("rejected")
+                .is_some()
+        );
+        assert!(effects.calls.borrow().is_empty());
+        start(
+            &request,
+            &effects,
+            "renders/",
+            &aliases,
+            ATTEMPT.parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            effects.calls.borrow()[0][2]["cutList"],
+            request["cutList"]
         );
     }
 

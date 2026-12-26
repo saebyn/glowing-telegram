@@ -68,6 +68,7 @@ assert.throws(
 );
 
 const renderStack = new Stack(app, 'RenderConsumerStack');
+const uploads = new Bucket(renderStack, 'Uploads');
 const pipeline = new RenderPipeline(renderStack, 'Render', {
   jobQueue: JobQueue.fromJobQueueArn(renderStack, 'Queue', renderStack.formatArn({
     service: 'batch', resource: 'job-queue', resourceName: 'render',
@@ -80,6 +81,10 @@ const pipeline = new RenderPipeline(renderStack, 'Render', {
     tagOrDigest: 'v1',
   }),
   inputBucket: new Bucket(renderStack, 'Input'),
+  additionalInputBuckets: {
+    archive: Bucket.fromBucketName(renderStack, 'Archive', 'consumer-archive'),
+    uploads,
+  },
   outputBucket: new Bucket(renderStack, 'Output'),
   outputPrefix: 'renders/',
 });
@@ -120,6 +125,24 @@ template.hasResource('AWS::Logs::LogGroup', {
 
 const renderTemplate = Template.fromStack(renderStack);
 renderTemplate.resourceCountIs('AWS::Events::EventBus', 1);
+renderTemplate.hasResourceProperties('AWS::Lambda::Function', {
+  Environment: { Variables: { INPUT_BUCKET_ALIASES: '["archive","uploads"]' } },
+});
+const definition = Object.values(renderTemplate.findResources('AWS::Batch::JobDefinition'))[0];
+const worker = definition.Properties.ContainerProperties;
+const buckets = worker.Environment.find((entry: { Name: string }) => entry.Name === 'ADDITIONAL_INPUT_BUCKETS');
+const uploadsId = renderStack.resolve(uploads.bucketName).Ref;
+assert.deepEqual(buckets.Value['Fn::Join'], ['', [
+  '{"archive":"consumer-archive","uploads":"', { Ref: uploadsId }, '"}',
+]]);
+const workerRole = worker.JobRoleArn['Fn::GetAtt'][0];
+const policies = renderTemplate.findResources('AWS::IAM::Policy', {
+  Properties: { Roles: Match.arrayWith([{ Ref: workerRole }]) },
+});
+const reads = Object.values(policies).flatMap(policy => policy.Properties.PolicyDocument.Statement)
+  .filter(statement => [statement.Action].flat().some(action => action.startsWith('s3:GetObject')));
+assert.match(JSON.stringify(reads), /consumer-archive/);
+assert.ok(JSON.stringify(reads).includes(uploadsId));
 renderTemplate.hasResourceProperties('AWS::Batch::JobDefinition', {
   ContainerProperties: { Command: ['Ref::attempt_id'], Image: 'example/renderer:v1' },
 });
