@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
 use std::process::Stdio;
@@ -85,6 +85,8 @@ struct RenderCutList {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RenderInputMedia {
     s3_location: String,
+    #[serde(default = "default_bucket_alias")]
+    bucket_alias: String,
     sections: Vec<RenderMediaSection>,
 }
 
@@ -233,6 +235,44 @@ fn exactly_one_argument() -> Result<String> {
     Ok(attempt_id)
 }
 
+fn default_bucket_alias() -> String {
+    "default".to_owned()
+}
+
+type InputBuckets = BTreeMap<String, String>;
+
+fn input_buckets(
+    default: &str,
+    additional: Option<&str>,
+) -> Result<InputBuckets> {
+    let mut buckets: InputBuckets =
+        serde_json::from_str(additional.unwrap_or("{}"))
+            .context("decode ADDITIONAL_INPUT_BUCKETS")?;
+    ensure!(
+        buckets
+            .iter()
+            .all(|(alias, name)| !alias.is_empty() && !name.is_empty()),
+        "empty input bucket alias or name"
+    );
+    ensure!(
+        buckets
+            .insert(default_bucket_alias(), default.to_owned())
+            .is_none(),
+        "default bucket alias is reserved"
+    );
+    Ok(buckets)
+}
+
+// Keep S3 keys out of local paths. A repeated object shares one download,
+// even if the cut list references it through different aliases.
+type Downloads = BTreeMap<(String, String), String>;
+
+struct RenderPlan {
+    cut_list: CutList,
+    duration_frames: i64,
+    downloads: Downloads,
+}
+
 async fn process(
     config: &Config,
     s3: &aws_sdk_s3::Client,
@@ -240,10 +280,16 @@ async fn process(
     source: RenderCutList,
     output_key: &str,
 ) -> Result<i32> {
-    let (cut_list, duration_frames) = normalize_cut_list(source)?;
+    let additional = env::var("ADDITIONAL_INPUT_BUCKETS").ok();
+    let buckets = input_buckets(&config.input_bucket, additional.as_deref())?;
+    let RenderPlan {
+        cut_list,
+        duration_frames,
+        downloads,
+    } = normalize_cut_list(source, &buckets)?;
 
     let input_dir = tempfile::tempdir().context("create input directory")?;
-    download_inputs(s3, &config.input_bucket, &cut_list, &input_dir).await?;
+    download_inputs(s3, downloads, &input_dir).await?;
 
     let output = NamedTempFile::new().context("create output file")?;
     run_ffmpeg(
@@ -262,35 +308,24 @@ async fn process(
 
 async fn download_inputs(
     s3: &aws_sdk_s3::Client,
-    bucket: &str,
-    cut_list: &CutList,
+    inputs: Downloads,
     input_dir: &TempDir,
 ) -> Result<()> {
-    let keys: BTreeSet<_> = cut_list
-        .input_media
-        .iter()
-        .map(|media| media.s3_location.clone())
-        .collect();
     let mut downloads = JoinSet::new();
 
-    for key in keys {
+    for ((bucket, key), filename) in inputs {
         let s3 = s3.clone();
-        let bucket = bucket.to_owned();
-        let destination = input_dir.path().join(&key);
+        let destination = input_dir.path().join(filename);
         downloads.spawn(async move {
-            let parent = destination.parent().ok_or_else(|| {
-                anyhow!("input key has no parent directory: {key}")
-            })?;
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("create directory for {key}"))?;
             let object = s3
                 .get_object()
-                .bucket(bucket)
+                .bucket(&bucket)
                 .key(&key)
                 .send()
                 .await
-                .with_context(|| format!("download s3 input {key}"))?;
+                .with_context(|| {
+                    format!("download s3 input s3://{bucket}/{key}")
+                })?;
             let mut source = object.body.into_async_read();
             let mut file = tokio::fs::File::create(&destination)
                 .await
@@ -506,7 +541,10 @@ async fn upload_output(
 }
 
 #[allow(clippy::too_many_lines)]
-fn normalize_cut_list(source: RenderCutList) -> Result<(CutList, i64)> {
+fn normalize_cut_list(
+    mut source: RenderCutList,
+    buckets: &InputBuckets,
+) -> Result<RenderPlan> {
     ensure!(source.version == "1.0.0", "unsupported cut list version");
     ensure!(
         !source.input_media.is_empty(),
@@ -529,10 +567,19 @@ fn normalize_cut_list(source: RenderCutList) -> Result<(CutList, i64)> {
         "too many overlay track items"
     );
 
-    for (media_index, media) in source.input_media.iter().enumerate() {
+    let mut downloads = Downloads::new();
+    for (media_index, media) in source.input_media.iter_mut().enumerate() {
         validate_s3_key(&media.s3_location).with_context(|| {
             format!("invalid inputMedia[{media_index}].s3Location")
         })?;
+        let bucket = buckets.get(&media.bucket_alias).with_context(|| {
+            format!("unknown inputMedia[{media_index}].bucketAlias")
+        })?;
+        let object = (bucket.clone(), std::mem::take(&mut media.s3_location));
+        let filename = downloads
+            .entry(object)
+            .or_insert_with(|| format!("input-{media_index}"));
+        media.s3_location.clone_from(filename);
         ensure!(
             !media.sections.is_empty(),
             "inputMedia[{media_index}].sections must not be empty"
@@ -705,7 +752,11 @@ fn normalize_cut_list(source: RenderCutList) -> Result<(CutList, i64)> {
         }),
     };
 
-    Ok((cut_list, duration_frames))
+    Ok(RenderPlan {
+        cut_list,
+        duration_frames,
+        downloads,
+    })
 }
 
 fn referenced_section(
@@ -885,7 +936,17 @@ mod tests {
     fn normalizes_duration_frames_and_computes_timeline() {
         let source: RenderCutList =
             serde_json::from_value(cut_list_json()).unwrap();
-        let (normalized, frames) = normalize_cut_list(source).unwrap();
+        let buckets = input_buckets("originals", None).unwrap();
+        let RenderPlan {
+            cut_list: normalized,
+            duration_frames: frames,
+            downloads,
+        } = normalize_cut_list(source, &buckets).unwrap();
+        assert_eq!(
+            downloads
+                [&("originals".into(), "new/tenant/stream/clip.mp4".into())],
+            normalized.input_media[0].s3_location
+        );
 
         assert_eq!(frames, 270);
         assert_eq!(
@@ -907,16 +968,65 @@ mod tests {
     }
 
     #[test]
+    fn mixed_sources_preserve_indexes_and_deduplicate_by_bucket_and_key() {
+        let buckets =
+            input_buckets("originals", Some(r#"{"archive":"old-videos"}"#))
+                .unwrap();
+        let mut value = cut_list_json();
+        let first = value["inputMedia"][0].clone();
+        let mut other = first.clone();
+        other["bucketAlias"] = json!("archive");
+        value["inputMedia"] = json!([first, other, first]);
+        value["outputTrack"][1]["mediaIndex"] = json!(1);
+        let plan = normalize_cut_list(
+            serde_json::from_value(value).unwrap(),
+            &buckets,
+        )
+        .unwrap();
+        let key = "new/tenant/stream/clip.mp4".to_owned();
+        let media = plan.cut_list.input_media;
+        assert_eq!(plan.downloads.len(), 2);
+        assert_eq!(
+            plan.downloads[&("originals".into(), key.clone())],
+            media[0].s3_location
+        );
+        assert_eq!(
+            plan.downloads[&("old-videos".into(), key)],
+            media[1].s3_location
+        );
+        assert_ne!(media[0].s3_location, media[1].s3_location);
+        assert_eq!(media[0].s3_location, media[2].s3_location);
+        assert_eq!(plan.cut_list.output_track[1].media_index, 1);
+    }
+
+    #[test]
+    fn rejects_unconfigured_sources_and_invalid_configuration() {
+        let buckets = input_buckets("originals", None).unwrap();
+        for alias in ["", "other", "originals"] {
+            let mut value = cut_list_json();
+            value["inputMedia"][0]["bucketAlias"] = json!(alias);
+            let source = serde_json::from_value(value).unwrap();
+            assert!(normalize_cut_list(source, &buckets).is_err());
+        }
+        for invalid in
+            ["bad", r#"{"default":"override"}"#, r#"{"archive":""}"#]
+        {
+            assert!(input_buckets("originals", Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unsafe_keys_and_invalid_references() {
+        let buckets = input_buckets("originals", None).unwrap();
         let mut value = cut_list_json();
         value["inputMedia"][0]["s3Location"] = json!("../secret.mp4");
         let source: RenderCutList = serde_json::from_value(value).unwrap();
-        assert!(normalize_cut_list(source).is_err());
+        assert!(normalize_cut_list(source, &buckets).is_err());
 
         let mut value = cut_list_json();
         value["outputTrack"][0]["sectionIndex"] = json!(9);
         let source: RenderCutList = serde_json::from_value(value).unwrap();
-        assert!(normalize_cut_list(source).is_err());
+        assert!(normalize_cut_list(source, &buckets).is_err());
     }
 
     #[test]

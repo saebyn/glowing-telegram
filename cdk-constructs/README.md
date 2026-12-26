@@ -231,10 +231,39 @@ An accepted request returns `{ batchJobId }`; invalid inputs return
 If the invocation response is lost, don't blindly resubmit: Batch submission
 does not provide an idempotency token.
 
+### Rendering from multiple buckets
+
+Existing jobs use `inputBucket` for every input. To mix recordings from several
+buckets, configure `additionalInputBuckets: { archive: archiveBucket }` on
+`RenderPipeline`. A trusted host can then submit these entries in the same
+`cutList.inputMedia` array:
+
+```json
+[
+  { "s3Location": "day/clip.mkv", "sections": [{ "startFrame": 0, "endFrame": 60 }] },
+  { "bucketAlias": "archive", "s3Location": "day/clip.mkv", "sections": [{ "startFrame": 0, "endFrame": 60 }] }
+]
+```
+
+Omitting `bucketAlias` or using the reserved alias `default` selects `inputBucket`.
+Additional aliases are case-sensitive, start with an ASCII letter and contain
+up to 64 ASCII letters, digits, underscores or hyphens. The starter rejects
+unknown aliases before staging. The worker resolves aliases independently and
+downloads each distinct bucket/key pair once. It never searches other buckets
+for missing keys.
+
+The worker has read access to all configured input buckets. The host must
+authorize each recording and derive both the alias and key from trusted
+metadata before invoking the starter. Deploy compatible starter and worker
+images before sending aliases.
+
+### Worker contract
+
 The worker gets an attempt ID as its sole argument and reads
 `inputs/<attemptId>.json` from `STAGING_BUCKET`. That version-1 manifest
-contains `renderId`, `cutList` and `outputKey`. Read source objects from
-`INPUT_BUCKET`, upload the MP4 to `outputKey` in `OUTPUT_BUCKET`, and write
+contains `renderId`, `cutList` and `outputKey`. Resolve source objects using
+`INPUT_BUCKET` and the optional JSON alias-to-bucket map `ADDITIONAL_INPUT_BUCKETS`.
+Upload the MP4 to `outputKey` in `OUTPUT_BUCKET`, and write
 `results/<attemptId>/<AWS_BATCH_JOB_ID>.json` to `STAGING_BUCKET` before
 exiting successfully. The result is `{ "version": 1, "renderSeconds": 42 }`.
 To report progress, invoke `REPORTER_FUNCTION` asynchronously with

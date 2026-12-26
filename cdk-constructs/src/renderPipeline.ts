@@ -19,7 +19,10 @@ export interface RenderPipelineProps {
   readonly image: ecs.ContainerImage;
   readonly startImage: lambda.DockerImageCode;
   readonly reporterImage: lambda.DockerImageCode;
+  /** Default for media without a bucketAlias. */
   readonly inputBucket: s3.IBucket;
+  /** Additional trusted source buckets, selected per inputMedia entry by alias. */
+  readonly additionalInputBuckets?: Readonly<Record<string, s3.IBucket>>;
   readonly outputBucket: s3.IBucket;
   /** Prefix for attempt-specific output keys; must be non-empty and end with `/`. */
   readonly outputPrefix: string;
@@ -79,6 +82,13 @@ export class RenderPipeline extends Construct {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
     props.inputBucket.grantRead(workerRole);
+    const sources = Object.entries(props.additionalInputBuckets ?? {});
+    for (const [alias, bucket] of sources) {
+      if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(alias) || alias === 'default') {
+        throw new Error(`Invalid or reserved input bucket alias: ${alias}`);
+      }
+      bucket.grantRead(workerRole);
+    }
     props.outputBucket.grantPut(workerRole, `${props.outputPrefix}*`);
     staging.grantRead(workerRole, 'inputs/*');
     staging.grantPut(workerRole, 'results/*');
@@ -89,6 +99,11 @@ export class RenderPipeline extends Construct {
       command: ['Ref::attempt_id'],
       environment: {
         INPUT_BUCKET: props.inputBucket.bucketName,
+        ...(sources.length ? {
+          ADDITIONAL_INPUT_BUCKETS: Stack.of(this).toJsonString(
+            Object.fromEntries(sources.map(([alias, bucket]) => [alias, bucket.bucketName])),
+          ),
+        } : {}),
         OUTPUT_BUCKET: props.outputBucket.bucketName,
         STAGING_BUCKET: staging.bucketName,
         REPORTER_FUNCTION: reporter.functionName,
@@ -120,6 +135,9 @@ export class RenderPipeline extends Construct {
       timeout: Duration.seconds(20),
       environment: {
         ...environment,
+        ...(sources.length ? {
+          INPUT_BUCKET_ALIASES: JSON.stringify(sources.map(([alias]) => alias)),
+        } : {}),
         JOB_QUEUE: props.jobQueue.jobQueueArn,
         JOB_DEFINITION: this.jobDefinition.jobDefinitionArn,
         FAILURE_QUEUE: this.failureQueue.queueUrl,
