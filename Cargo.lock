@@ -4419,7 +4419,7 @@ dependencies = [
  "gt_ingestion_state",
  "lambda_runtime",
  "openai_dive",
- "reqwest 0.13.5",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
