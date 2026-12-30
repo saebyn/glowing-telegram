@@ -13,11 +13,13 @@ categories.workspace = true
 [dependencies]
 aws-config.workspace = true
 aws-sdk-s3.workspace = true
+gt_app.workspace = true
 gt_ffmpeg = { path = "../gt_ffmpeg" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

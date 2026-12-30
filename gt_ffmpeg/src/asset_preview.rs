@@ -1,5 +1,5 @@
 use std::{path::Path, process::Stdio};
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::ffprobe::{ASSET_INPUT_OPTIONS, FFProbeOutput};
 
@@ -30,9 +30,23 @@ pub async fn generate_asset_preview(
     {
         return Err("first video stream contains cover art".into());
     }
-    let status = preview_command(input, output, video.codec_name.as_deref())
-        .status()
-        .await?;
+    let mut child =
+        preview_command(input, output, video.codec_name.as_deref())
+            .stderr(Stdio::piped())
+            .spawn()?;
+    let mut stderr = child.stderr.take().ok_or("missing FFmpeg stderr")?;
+    // Keep decoder diagnostics inside the host's structured logs. Drain
+    // the pipe even if a damaged file produces more than one buffer.
+    let mut buffer = [0; 4096];
+    let len = stderr.read(&mut buffer).await?;
+    if len > 0 {
+        tracing::error!(
+            diagnostic = %String::from_utf8_lossy(&buffer[..len]).trim(),
+            "FFmpeg reported a WebM preview error"
+        );
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+    }
+    let status = child.wait().await?;
     if !status.success() {
         return Err(format!("WebM preview failed with status {status}").into());
     }

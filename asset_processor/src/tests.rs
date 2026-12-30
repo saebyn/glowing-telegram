@@ -3,8 +3,6 @@ use serde_json::json;
 
 fn job() -> Job {
     Job {
-        input_bucket: "originals".into(),
-        output_bucket: "media".into(),
         input_key: "uploads/123/source.mov".into(),
         preview_key: "assets/456/preview.webm".into(),
         metadata_key: "assets/456/metadata.json".into(),
@@ -13,19 +11,23 @@ fn job() -> Job {
 
 #[test]
 fn requires_resolved_parameters_and_distinct_objects() {
+    let mut config = Config {
+        input_bucket: "originals".into(),
+        output_bucket: "media".into(),
+    };
     let mut input = job();
-    assert!(input.validate().is_ok());
+    assert!(input.validate(&config).is_ok());
     input.metadata_key.clone_from(&input.preview_key);
-    assert!(input.validate().is_err());
+    assert!(input.validate(&config).is_err());
     input.metadata_key = "Ref::metadataKey".into();
-    assert!(input.validate().is_err());
+    assert!(input.validate(&config).is_err());
     input.metadata_key.clone_from(&input.input_key);
-    assert!(input.validate().is_ok()); // Separate buckets
-    input.output_bucket.clone_from(&input.input_bucket);
-    assert!(input.validate().is_err());
+    assert!(input.validate(&config).is_ok()); // Separate buckets
+    config.output_bucket.clone_from(&config.input_bucket);
+    assert!(input.validate(&config).is_err());
     input.metadata_key = "metadata.json".into();
     input.preview_key.clone_from(&input.input_key);
-    assert!(input.validate().is_err());
+    assert!(input.validate(&config).is_err());
 }
 
 fn probe(count: u64, audio: bool) -> FFProbeOutput {

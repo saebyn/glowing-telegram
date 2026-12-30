@@ -68,6 +68,7 @@ export class AssetProcessingJob extends Construct {
       environment: {
         INPUT_BUCKET: props.inputBucket.bucketName,
         OUTPUT_BUCKET: props.outputBucket.bucketName,
+        RUST_LOG: 'info',
       },
       cpu: 4,
       memory: Size.gibibytes(8),

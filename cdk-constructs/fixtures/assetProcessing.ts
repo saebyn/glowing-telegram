@@ -47,6 +47,7 @@ export function checkAssetProcessing(app: App) {
       Environment: [
         { Name: 'INPUT_BUCKET', Value: 'consumer-originals' },
         { Name: 'OUTPUT_BUCKET', Value: 'consumer-media' },
+        { Name: 'RUST_LOG', Value: 'info' },
       ],
       EphemeralStorage: { SizeInGiB: 50 },
       NetworkConfiguration: { AssignPublicIp: 'ENABLED' },

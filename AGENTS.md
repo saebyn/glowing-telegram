@@ -1,5 +1,15 @@
 # Agent Instructions
 
+## Rust Lambda and Batch entry points
+
+- Use `gt_app::create_app_context()` and implement `gt_app::ContextProvider`
+  for the application context. Build clients from the supplied AWS SDK
+  configuration. The shared initializer loads environment settings and
+  installs the JSON tracing subscriber.
+- Use structured `tracing` events for diagnostics, including startup errors
+  and job failures. Avoid `println!` and `eprintln!` for logging. Set
+  `RUST_LOG` in the construct so the intended events reach CloudWatch.
+
 ## Validation
 
 - For Rust changes, run `cargo fmt`, `cargo test --workspace`, and
