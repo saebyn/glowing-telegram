@@ -8,6 +8,67 @@ depend on this package; this package must never depend on the app.
 The package is intended for public distribution on npm. Constructs are added
 incrementally.
 
+## AssetProcessingJob
+
+Process one uploaded video independently of recording ingestion. The construct
+creates a Fargate Batch job definition, its roles and logs. The host supplies
+the queue, buckets and worker image, chooses authorized keys, submits jobs and
+tracks their status. The worker needs no database or ingestion state Lambda.
+
+```ts
+import {
+  AssetProcessingJob, type AssetProcessingParameters,
+} from '@saebyn/glowing-telegram-cdk-constructs';
+import { ContainerImage } from 'aws-cdk-lib/aws-ecs';
+import { Repository } from 'aws-cdk-lib/aws-ecr';
+
+const processor = new AssetProcessingJob(stack, 'Assets', {
+  inputBucket: originalsBucket,
+  outputBucket: mediaBucket,
+  inputKeyPattern: 'uploads/*',
+  outputKeyPattern: 'tenants/*/assets/*',
+  image: ContainerImage.fromEcrRepository(
+    Repository.fromRepositoryName(stack, 'AssetImage', 'glowing-telegram/asset-processor'),
+    releaseTag,
+  ),
+});
+processor.jobDefinition.grantSubmitJob(submitter, queue);
+
+// At submission time, pass the definition ARN, queue ARN and these parameters.
+const parameters: AssetProcessingParameters = {
+  inputKey: 'uploads/123/source.mov',
+  previewKey: 'tenants/1/assets/456/v1/preview.webm',
+  metadataKey: 'tenants/1/assets/456/v1/metadata.json',
+};
+```
+
+Use the `asset_processor` image target from the same release. The job runs
+with 4 vCPUs, 8 GiB RAM, a 45-minute timeout and one attempt. Set
+`assignPublicIp` to suit the queue's network and size `ephemeralStorageSize`
+for the image, original and preview together (20 GiB by default). Input and
+output IAM key patterns default to all objects in the respective buckets.
+Restrict submission to a trusted service that validates ownership of all keys.
+
+The worker probes a self-contained MOV, MP4, MKV or WebM, counts decoded
+frames and encodes the first video track as VP9 at up to 480 pixels high.
+It preserves native transparency, leaves color keying to the consumer and
+includes stereo Opus from the first audio track when present. The worker
+checks the preview's decoded frame count and audio presence against the
+source before uploading it with content type `video/webm`.
+
+The last write is `application/json` at `metadataKey`. The exported
+`AssetProcessingResult` describes this document. It contains `schemaVersion`
+(1), `inputKey`, `previewKey`, `frameCount`, `frameRate` (numerator and
+denominator), `hasAudio` and normalized source `ffprobeMetadata`. The rate
+uses the first video stream's average rate with its nominal rate as a
+fallback. The original is retained. Use distinct output keys per revision
+and consume results on Batch success. A failed metadata write can leave a
+preview in the bucket. Both outputs use single S3 PutObject requests.
+
+Run the optional local transparency test with
+`cargo test -p asset_processor -- --ignored` on a machine with FFmpeg,
+ffprobe and libvpx. It requires no AWS access.
+
 ## StreamIngestionPipeline
 
 The host supplies an ingestion state Lambda, originals and derived media buckets,

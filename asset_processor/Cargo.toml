@@ -1,0 +1,23 @@
+[package]
+name = "asset_processor"
+description = "Probe video assets and produce WebM previews for AWS Batch"
+version = "0.1.0"
+edition = "2021"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+gt_ffmpeg = { path = "../gt_ffmpeg" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+
+[lints]
+workspace = true

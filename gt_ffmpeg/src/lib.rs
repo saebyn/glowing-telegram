@@ -1,3 +1,4 @@
+pub mod asset_preview;
 pub mod audio_extraction;
 pub mod audio_peaks;
 pub mod edit;

@@ -41,6 +41,10 @@ case $SERVICE in
     FUNCTION_NAME=""
     ECR_REPOSITORY="glowing-telegram/audio-transcription"
     ;;
+  asset_processor)
+    FUNCTION_NAME=""
+    ECR_REPOSITORY="glowing-telegram/asset-processor"
+    ;;
   video_ingestor)
     FUNCTION_NAME=""
     ECR_REPOSITORY="glowing-telegram/video-ingestor"

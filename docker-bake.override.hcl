@@ -11,6 +11,12 @@ target "ai_chat_lambda" {
   ]
 }
 
+target "asset_processor" {
+  tags = [
+    "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/asset-processor:${IMAGE_TAG}"
+  ]
+}
+
 target "audio_transcriber" {
   tags = [
     "159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/audio-transcription:${IMAGE_TAG}"

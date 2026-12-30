@@ -98,6 +98,12 @@ FROM runtime_base AS ai_chat_lambda
 COPY --from=rust_builder /app/target/release/ai_chat_lambda /bootstrap
 ENTRYPOINT ["/bootstrap"]
 
+# asset_processor
+FROM runtime AS asset_processor
+COPY --from=rust_builder /app/target/release/asset_processor /app/asset_processor
+USER ${USER}
+ENTRYPOINT ["/app/asset_processor"]
+
 # audio_transcriber
 FROM runtime AS audio_transcriber
 

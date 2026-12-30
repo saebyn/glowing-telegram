@@ -29,6 +29,7 @@ export default class RepoStack extends cdk.Stack {
         'summarize-transcription-lambda',
         'ingestion-state-lambda',
         'audio-transcription',
+        'asset-processor',
         'video-ingestor',
         'twitch-lambda',
         'youtube-lambda',
