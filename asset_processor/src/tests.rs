@@ -1,11 +1,11 @@
 use super::*;
 use serde_json::json;
 
-fn job() -> Job {
-    Job {
-        input_key: "uploads/123/source.mov".into(),
-        preview_key: "assets/456/preview.webm".into(),
-        metadata_key: "assets/456/metadata.json".into(),
+fn asset_keys() -> AssetKeys {
+    AssetKeys {
+        source: "uploads/123/source.mov".into(),
+        preview: "assets/456/preview.webm".into(),
+        metadata: "assets/456/metadata.json".into(),
     }
 }
 
@@ -15,19 +15,19 @@ fn requires_resolved_parameters_and_distinct_objects() {
         input_bucket: "originals".into(),
         output_bucket: "media".into(),
     };
-    let mut input = job();
-    assert!(input.validate(&config).is_ok());
-    input.metadata_key.clone_from(&input.preview_key);
-    assert!(input.validate(&config).is_err());
-    input.metadata_key = "Ref::metadataKey".into();
-    assert!(input.validate(&config).is_err());
-    input.metadata_key.clone_from(&input.input_key);
-    assert!(input.validate(&config).is_ok()); // Separate buckets
+    let mut keys = asset_keys();
+    assert!(keys.validate(&config).is_ok());
+    keys.metadata.clone_from(&keys.preview);
+    assert!(keys.validate(&config).is_err());
+    keys.metadata = "Ref::metadataKey".into();
+    assert!(keys.validate(&config).is_err());
+    keys.metadata.clone_from(&keys.source);
+    assert!(keys.validate(&config).is_ok()); // Separate buckets
     config.output_bucket.clone_from(&config.input_bucket);
-    assert!(input.validate(&config).is_err());
-    input.metadata_key = "metadata.json".into();
-    input.preview_key.clone_from(&input.input_key);
-    assert!(input.validate(&config).is_err());
+    assert!(keys.validate(&config).is_err());
+    keys.metadata = "metadata.json".into();
+    keys.preview.clone_from(&keys.source);
+    assert!(keys.validate(&config).is_err());
 }
 
 fn probe(count: u64, audio: bool) -> FFProbeOutput {
@@ -52,12 +52,12 @@ fn probe(count: u64, audio: bool) -> FFProbeOutput {
 
 #[test]
 fn reports_source_clock_count_and_audio_with_stable_object_keys() {
-    let input = job();
-    let result = metadata(&input, probe(30, true), &probe(30, true)).unwrap();
+    let keys = asset_keys();
+    let result = metadata(&keys, probe(30, true), &probe(30, true)).unwrap();
     let result = serde_json::to_value(result).unwrap();
     assert_eq!(result["schemaVersion"], 1);
-    assert_eq!(result["inputKey"], input.input_key);
-    assert_eq!(result["previewKey"], input.preview_key);
+    assert_eq!(result["inputKey"], keys.source);
+    assert_eq!(result["previewKey"], keys.preview);
     assert_eq!(result["frameCount"], 30);
     assert_eq!(
         result["frameRate"],
@@ -65,18 +65,15 @@ fn reports_source_clock_count_and_audio_with_stable_object_keys() {
     );
     assert_eq!(result["hasAudio"], true);
     assert_eq!(result["ffprobeMetadata"]["streams"][1]["channels"], 2);
-    assert_eq!(
-        result["ffprobeMetadata"]["format"]["filename"],
-        input.input_key
-    );
+    assert_eq!(result["ffprobeMetadata"]["format"]["filename"], keys.source);
 }
 
 #[test]
 fn falls_back_to_nominal_rate_only_if_valid() {
-    let input = job();
+    let keys = asset_keys();
     let mut source = probe(30, false);
     source.streams[0].avg_frame_rate = Some("0/0".into());
-    let result = metadata(&input, source, &probe(30, false)).unwrap();
+    let result = metadata(&keys, source, &probe(30, false)).unwrap();
     assert_eq!(
         result.frame_rate,
         FrameRate {
@@ -87,16 +84,20 @@ fn falls_back_to_nominal_rate_only_if_valid() {
     assert!(!result.has_audio);
     let mut source = result.ffprobe_metadata;
     source.streams[0].r_frame_rate = Some("0/1".into());
-    assert!(metadata(&input, source, &probe(30, false)).is_err());
+    assert!(metadata(&keys, source, &probe(30, false)).is_err());
 }
 
 #[test]
 fn rejects_mismatched_previews() {
-    assert!(metadata(&job(), probe(30, false), &probe(29, false)).is_err());
-    assert!(metadata(&job(), probe(30, true), &probe(30, false)).is_err());
+    assert!(
+        metadata(&asset_keys(), probe(30, false), &probe(29, false)).is_err()
+    );
+    assert!(
+        metadata(&asset_keys(), probe(30, true), &probe(30, false)).is_err()
+    );
     let mut source = probe(30, false);
     source.streams[0].pix_fmt = Some("yuva444p12le".into());
-    assert!(metadata(&job(), source, &probe(30, false)).is_err());
+    assert!(metadata(&asset_keys(), source, &probe(30, false)).is_err());
 }
 
 // This smoke test runs the real local processing path without AWS credentials.
@@ -124,8 +125,8 @@ async fn transparent_half_second_mov_survives_webm_preview() -> Result<()> {
         .status()
         .await?;
     assert!(status.success());
-    let input_job = job();
-    let result = process(&input_job, &input, &output).await?;
+    let keys = asset_keys();
+    let result = process(&keys, &input, &output).await?;
     assert_eq!(result.frame_count, 30);
     assert!(!result.has_audio);
     assert_eq!(
@@ -184,8 +185,8 @@ async fn preview_includes_opus_at_the_source_video_cadence() -> Result<()> {
         .status()
         .await?;
     assert!(status.success());
-    let input_job = job();
-    let result = process(&input_job, &input, &output).await?;
+    let keys = asset_keys();
+    let result = process(&keys, &input, &output).await?;
     assert!(result.has_audio);
     assert_eq!(result.frame_count, 15);
     assert_eq!(

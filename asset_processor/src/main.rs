@@ -7,7 +7,12 @@ use gt_ffmpeg::{
     ffprobe::{FFProbeOutput, FFProbeStream, probe_asset},
 };
 use serde::{Deserialize, Serialize};
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    future::{Future, ready},
+    path::Path,
+    process::ExitCode,
+};
 use tokio::{fs::File, io::AsyncWriteExt};
 
 type Result<T> =
@@ -25,31 +30,34 @@ struct AppContext {
 }
 
 impl gt_app::ContextProvider<Config> for AppContext {
-    async fn new(config: Config, aws_config: aws_config::SdkConfig) -> Self {
-        Self {
+    fn new(
+        config: Config,
+        aws_config: aws_config::SdkConfig,
+    ) -> impl Future<Output = Self> {
+        ready(Self {
             config,
             s3: Client::new(&aws_config),
-        }
+        })
     }
 }
 
-struct Job {
-    input_key: String,
-    preview_key: String,
-    metadata_key: String,
+struct AssetKeys {
+    source: String,
+    preview: String,
+    metadata: String,
 }
 
-impl Job {
+impl AssetKeys {
     fn validate(&self, config: &Config) -> Result<()> {
-        for key in [&self.input_key, &self.preview_key, &self.metadata_key] {
+        for key in [&self.source, &self.preview, &self.metadata] {
             if key.trim().is_empty() || key.starts_with("Ref::") {
                 return Err("missing asset processing parameter".into());
             }
         }
-        if self.preview_key == self.metadata_key
+        if self.preview == self.metadata
             || (config.input_bucket == config.output_bucket
-                && (self.input_key == self.preview_key
-                    || self.input_key == self.metadata_key))
+                && (self.source == self.preview
+                    || self.source == self.metadata))
         {
             return Err(
                 "source, preview and metadata must be distinct objects".into(),
@@ -100,7 +108,7 @@ fn has_alpha(video: &FFProbeStream) -> bool {
 }
 
 fn metadata<'a>(
-    job: &'a Job,
+    keys: &'a AssetKeys,
     mut source: FFProbeOutput,
     preview: &FFProbeOutput,
 ) -> Result<AssetMetadata<'a>> {
@@ -133,11 +141,11 @@ fn metadata<'a>(
         return Err("preview audio presence differs from source".into());
     }
     // The local temporary path has no meaning to consumers.
-    source.format.filename.clone_from(&job.input_key);
+    source.format.filename.clone_from(&keys.source);
     Ok(AssetMetadata {
         schema_version: 1,
-        input_key: &job.input_key,
-        preview_key: &job.preview_key,
+        input_key: &keys.source,
+        preview_key: &keys.preview,
         frame_count,
         frame_rate,
         has_audio,
@@ -146,14 +154,14 @@ fn metadata<'a>(
 }
 
 async fn process<'a>(
-    job: &'a Job,
+    keys: &'a AssetKeys,
     input: &Path,
     output: &Path,
 ) -> Result<AssetMetadata<'a>> {
     let source = probe_asset(input).await?;
     generate_asset_preview(input, output, &source).await?;
     let preview = probe_asset(output).await?;
-    metadata(job, source, &preview)
+    metadata(keys, source, &preview)
 }
 
 #[tokio::main]
@@ -169,17 +177,17 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let AppContext { config, s3 } = gt_app::create_app_context().await?;
-    let [input_key, preview_key, metadata_key]: [String; 3] = env::args()
+    let [source, preview, metadata]: [String; 3] = env::args()
         .skip(1)
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_| "expected inputKey, previewKey and metadataKey")?;
-    let job = Job {
-        input_key,
-        preview_key,
-        metadata_key,
+    let keys = AssetKeys {
+        source,
+        preview,
+        metadata,
     };
-    job.validate(&config)?;
+    keys.validate(&config)?;
     tracing::info!("Downloading video asset");
     let work = tempfile::tempdir()?;
     let input = work.path().join("source");
@@ -187,7 +195,7 @@ async fn run() -> Result<()> {
     let object = s3
         .get_object()
         .bucket(&config.input_bucket)
-        .key(&job.input_key)
+        .key(&keys.source)
         .send()
         .await?;
     let mut file = File::create(&input).await?;
@@ -203,11 +211,11 @@ async fn run() -> Result<()> {
     }
 
     tracing::info!(source_bytes = size, "Generating WebM preview");
-    let result = process(&job, &input, &output).await?;
+    let result = process(&keys, &input, &output).await?;
     let json = serde_json::to_vec(&result)?;
     s3.put_object()
         .bucket(&config.output_bucket)
-        .key(&job.preview_key)
+        .key(&keys.preview)
         .content_type("video/webm")
         .body(ByteStream::from_path(&output).await?)
         .send()
@@ -215,7 +223,7 @@ async fn run() -> Result<()> {
     // A new metadata object is only visible after the preview is available.
     s3.put_object()
         .bucket(&config.output_bucket)
-        .key(&job.metadata_key)
+        .key(&keys.metadata)
         .content_type("application/json")
         .body(ByteStream::from(json))
         .send()
