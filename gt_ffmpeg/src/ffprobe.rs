@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
+use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 
 type Result<T> =
@@ -8,6 +8,15 @@ type Result<T> =
 // Recording metadata is consumed as a JavaScript number as well as a Rust
 // integer. Counts must remain exact in both representations.
 pub(crate) const MAX_VIDEO_FRAME_COUNT: u64 = 9_007_199_254_740_991;
+
+// Uploaded assets must be self-contained local files. In particular, never
+// interpret an uploaded playlist as instructions to open other resources.
+pub(crate) const ASSET_INPUT_OPTIONS: &[&str] = &[
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2",
+];
 
 /*
 Sample ffprobe output
@@ -325,7 +334,8 @@ pub struct FFProbeStream {
     pub sample_aspect_ratio: Option<String>,
     pub display_aspect_ratio: Option<String>,
     pub pix_fmt: Option<String>,
-    pub level: Option<u32>,
+    // ProRes and VP9 can report FF_LEVEL_UNKNOWN (-99).
+    pub level: Option<i32>,
     pub color_range: Option<String>,
     pub color_space: Option<String>,
     pub color_transfer: Option<String>,
@@ -338,7 +348,8 @@ pub struct FFProbeStream {
     pub r_frame_rate: Option<String>,
     pub avg_frame_rate: Option<String>,
     pub time_base: Option<String>,
-    pub start_pts: Option<u32>,
+    // Opus pre-roll commonly starts at a negative timestamp.
+    pub start_pts: Option<i64>,
     pub start_time: Option<String>,
     pub bits_per_raw_sample: Option<String>,
 
@@ -379,11 +390,13 @@ pub struct FFProbeDisposition {
     pub still_image: u32,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct FFProbeTags {
     #[serde(rename = "DURATION")]
     pub duration: Option<String>,
+    #[serde(alias = "ALPHA_MODE", skip_serializing_if = "Option::is_none")]
+    pub alpha_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -405,6 +418,7 @@ pub struct FFProbeFormat {
     #[serde(deserialize_with = "str_to_u32")]
     pub bit_rate: Option<u32>,
     pub probe_score: u32,
+    #[serde(default)]
     pub tags: FFProbeTags,
 }
 
@@ -445,7 +459,7 @@ impl FFProbeOutput {
 /// # Errors
 /// `Box<dyn std::error::Error + Send + Sync>` - If ffprobe fails to execute or the output is not parsable
 pub async fn probe(path: &str) -> Result<FFProbeOutput> {
-    run_probe(path, false).await
+    run_probe(Path::new(path), false, &[]).await
 }
 
 /// Read source metadata and count decoded frames through the complete input.
@@ -455,11 +469,23 @@ pub async fn probe(path: &str) -> Result<FFProbeOutput> {
 /// # Errors
 /// Rejects process or decoding errors and missing or invalid video counts.
 pub async fn probe_with_frame_count(path: &str) -> Result<FFProbeOutput> {
-    run_probe(path, true).await
+    run_probe(Path::new(path), true, &[]).await
 }
 
-async fn run_probe(path: &str, count_frames: bool) -> Result<FFProbeOutput> {
-    tracing::info!(path, count_frames, "Probing source recording");
+/// Probe a local MOV/MP4 or Matroska/WebM asset and count decoded frames.
+///
+/// # Errors
+/// Rejects unsupported inputs, decoding errors and invalid video frame counts.
+pub async fn probe_asset(path: &Path) -> Result<FFProbeOutput> {
+    run_probe(path, true, ASSET_INPUT_OPTIONS).await
+}
+
+async fn run_probe(
+    path: &Path,
+    count_frames: bool,
+    input_options: &[&str],
+) -> Result<FFProbeOutput> {
+    tracing::info!(path = %path.display(), count_frames, "Probing media");
 
     let mut command = Command::new("ffprobe");
     command
@@ -480,6 +506,7 @@ async fn run_probe(path: &str, count_frames: bool) -> Result<FFProbeOutput> {
             .arg("-count_frames");
     }
     let mut child = command
+        .args(input_options)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -553,6 +580,25 @@ mod tests {
             },
         }))
         .expect("parse source metadata")
+    }
+
+    #[test]
+    fn reads_webm_alpha_and_signed_codec_metadata() {
+        let metadata = metadata_with_streams(json!([
+            {"index": 0, "codec_type": "video", "level": -99, "tags": {"ALPHA_MODE": "1"}},
+            {"index": 1, "codec_type": "audio", "start_pts": -7},
+        ]));
+        assert_eq!(metadata.streams[0].level, Some(-99));
+        assert_eq!(metadata.streams[1].start_pts, Some(-7));
+        assert_eq!(
+            metadata.streams[0]
+                .tags
+                .as_ref()
+                .unwrap()
+                .alpha_mode
+                .as_deref(),
+            Some("1")
+        );
     }
 
     #[test]

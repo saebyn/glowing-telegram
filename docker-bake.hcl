@@ -4,6 +4,7 @@
 group "all" {
   targets = [
     "ai_chat_lambda",
+    "asset_processor",
     "audio_transcriber",
     "chat_processor_lambda",
     "crud_api",
@@ -62,6 +63,7 @@ group "batch1" {
 # Second batch - larger images with special requirements  
 group "batch2" {
   targets = [
+    "asset_processor",
     "audio_transcriber",
     "media_lambda",
     "render_job",
@@ -75,6 +77,13 @@ target "ai_chat_lambda" {
   context = "."
   target = "ai_chat_lambda"
   tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/ai-chat-lambda:latest"]
+}
+
+target "asset_processor" {
+  dockerfile = "Dockerfile"
+  context = "."
+  target = "asset_processor"
+  tags = ["159222827421.dkr.ecr.us-west-2.amazonaws.com/glowing-telegram/asset-processor:latest"]
 }
 
 target "audio_transcriber" {
